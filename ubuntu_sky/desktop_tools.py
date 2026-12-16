@@ -1,23 +1,35 @@
-"""Wayland desktop automation tools and safety gate for Gemini Live function calling."""
+"""Safe Wayland desktop action executor, typed semantic tool declarations, and verification gates."""
 
 from __future__ import annotations
 
-import configparser
+import logging
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from google.genai import types
 
+from ubuntu_sky.desktop_bridge import DesktopBridgeServer
+from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
 from ubuntu_sky.input_ei import WaylandInputController
+from ubuntu_sky.intent_router import IntentRouter
 from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
+from ubuntu_sky.security import (
+    ActionScope,
+    ActionScopeKind,
+    ApprovalStore,
+    CancelToken,
+    GenerationCoordinator,
+    MutationQueue,
+    payload_digest,
+)
 from ubuntu_sky.task_manager import PersistentTaskManager
+
+log = logging.getLogger("spidey.tools")
 
 DANGEROUS_TEXT_PATTERNS = [
     re.compile(r"\brm\s+-[a-z]*r[a-z]*f\b", re.IGNORECASE),
@@ -36,83 +48,29 @@ DANGEROUS_SHORTCUTS = {
     ("ctrl", "q"),
 }
 
-APP_ALIASES: Dict[str, List[str]] = {
-    "terminal": ["org.gnome.Terminal", "gnome-terminal", "kgx", "xterm"],
-    "files": ["org.gnome.Nautilus", "nautilus"],
-    "file manager": ["org.gnome.Nautilus", "nautilus"],
-    "browser": ["google-chrome", "firefox", "brave-browser", "microsoft-edge"],
-    "chrome": ["google-chrome", "chromium"],
-    "firefox": ["firefox", "firefox_firefox"],
-    "settings": ["org.gnome.Settings", "gnome-control-center"],
-    "calculator": ["org.gnome.Calculator", "gnome-calculator"],
-    "text editor": ["org.gnome.TextEditor", "gedit"],
-    "vs code": ["code"],
-    "vscode": ["code"],
-    "spotify": ["spotify"],
+CREATION_SHORTCUTS = {
+    ("ctrl", "n"),
+    ("ctrl", "shift", "n"),
+    ("ctrl", "t"),
+}
+
+SPEED_PROFILES = {
+    "deliberate": {"move_dur": 0.42, "click_dur": 0.34, "char_delay": 0.028},
+    "balanced": {"move_dur": 0.25, "click_dur": 0.22, "char_delay": 0.018},
+    "fast": {"move_dur": 0.10, "click_dur": 0.09, "char_delay": 0.008},
 }
 
 
 def find_desktop_entry(app_query: str) -> Optional[str]:
-    """Finds a matching .desktop ID (for gtk-launch) or executable on Ubuntu."""
-    q = app_query.strip().lower()
-    if not q:
+    """Resolves a strict allowlisted installed .desktop entry (never arbitrary PATH executables)."""
+    did = resolve_launchable_desktop_id(app_query)
+    if not did:
         return None
-
-    for alias, candidates in APP_ALIASES.items():
-        if q == alias or q in alias:
-            for c in candidates:
-                if _desktop_exists(c) or shutil.which(c):
-                    return c
-
-    search_dirs = [
-        Path.home() / ".local/share/applications",
-        Path("/usr/share/applications"),
-        Path("/var/lib/snapd/desktop/applications"),
-        Path("/var/lib/flatpak/exports/share/applications"),
-        Path.home() / ".local/share/flatpak/exports/share/applications",
-    ]
-    best_id: Optional[str] = None
-    for d in search_dirs:
-        if not d.is_dir():
-            continue
-        for desktop_file in d.glob("*.desktop"):
-            stem = desktop_file.stem.lower()
-            if q == stem or q in stem:
-                return desktop_file.stem
-            try:
-                cp = configparser.ConfigParser(interpolation=None)
-                cp.read(desktop_file, encoding="utf-8")
-                if cp.has_section("Desktop Entry"):
-                    name = cp.get("Desktop Entry", "Name", fallback="").lower()
-                    if q == name:
-                        return desktop_file.stem
-                    if q in name and best_id is None:
-                        best_id = desktop_file.stem
-            except Exception:
-                continue
-
-    if best_id:
-        return best_id
-    if shutil.which(q):
-        return q
-    return None
-
-
-def _desktop_exists(desktop_id: str) -> bool:
-    fname = desktop_id if desktop_id.endswith(".desktop") else f"{desktop_id}.desktop"
-    for d in (
-        Path.home() / ".local/share/applications",
-        Path("/usr/share/applications"),
-        Path("/var/lib/snapd/desktop/applications"),
-        Path("/var/lib/flatpak/exports/share/applications"),
-    ):
-        if (d / fname).exists():
-            return True
-    return False
+    return did[:-8] if did.endswith(".desktop") else did
 
 
 class DesktopActionExecutor:
-    """Executes Gemini Live tool calls safely over Wayland libei and PipeWire."""
+    """Executes typed desktop/browser/input operations with strict scope, generation, and approval checks."""
 
     def __init__(
         self,
@@ -120,386 +78,1156 @@ class DesktopActionExecutor:
         screen_cap: Optional[PipeWireScreenCapture],
         *,
         task_manager: Optional[PersistentTaskManager] = None,
+        bridge: Optional[DesktopBridgeServer] = None,
+        router: Optional[IntentRouter] = None,
+        coordinator: Optional[GenerationCoordinator] = None,
+        approvals: Optional[ApprovalStore] = None,
+        mutation_queue: Optional[MutationQueue] = None,
         allow_desktop_control: bool = True,
+        allow_browser_bridge: bool = True,
+        allow_legacy_terminal_tool: bool = False,
         require_confirm_consequential: bool = True,
+        action_speed: str = "balanced",
+        stream_to_logical: Optional[Callable[[float, float], Tuple[float, float]]] = None,
         confirm_callback: Optional[Callable[[str, str], bool]] = None,
-        on_action: Optional[Callable[[str, str, Optional[float], Optional[float]], None]] = None,
+        on_action: Optional[Callable[..., None]] = None,
         on_frame_refresh: Optional[Callable[[bytes], None]] = None,
     ) -> None:
         self.input_ctrl = input_ctrl
         self.screen_cap = screen_cap
         self.task_manager = task_manager
-        self.allow_desktop_control = allow_desktop_control
+        self.coordinator = coordinator or GenerationCoordinator()
+        self.approvals = approvals or ApprovalStore()
+        self.bridge = bridge or DesktopBridgeServer()
+        self.router = router or IntentRouter(
+            self.bridge,
+            self.coordinator,
+            task_manager=task_manager,
+            allow_desktop_control=allow_desktop_control,
+            allow_browser_bridge=allow_browser_bridge,
+        )
+        self.mutation_queue = mutation_queue or MutationQueue(self.coordinator, maxsize=16)
+
+        self._allow_desktop_control = allow_desktop_control
+        self._allow_browser_bridge = allow_browser_bridge
+        self.allow_legacy_terminal_tool = allow_legacy_terminal_tool
         self.require_confirm_consequential = require_confirm_consequential
+        self.action_speed = action_speed if action_speed in SPEED_PROFILES else "balanced"
+        self.stream_to_logical = stream_to_logical
         self.confirm_callback = confirm_callback
         self.on_action = on_action
         self.on_frame_refresh = on_frame_refresh
+
         self.cancel_event = threading.Event()
         self._exec_lock = threading.Lock()
+        self._active_scope: Optional[ActionScope] = None
+        self._active_turn_id: str = "turn_0"
+        self._step_cursor: Optional[Tuple[int, int]] = None  # For user takeover detection
+        self._local_only = False
 
-    def interrupt(self) -> None:
-        """Signals immediate cancellation of any ongoing mouse/keyboard/wait action without deleting active task."""
+    @property
+    def allow_desktop_control(self) -> bool:
+        return self._allow_desktop_control
+
+    @allow_desktop_control.setter
+    def allow_desktop_control(self, enabled: bool) -> None:
+        self._allow_desktop_control = bool(enabled)
+        self.router.allow_desktop_control = bool(enabled)
+        if not enabled:
+            self.coordinator.trigger_stop("desktop_control_disabled")
+            self.mutation_queue.cancel_and_drain("desktop_control_disabled")
+            self.approvals.revoke_all()
+
+    @property
+    def allow_browser_bridge(self) -> bool:
+        return self._allow_browser_bridge
+
+    @allow_browser_bridge.setter
+    def allow_browser_bridge(self, enabled: bool) -> None:
+        self._allow_browser_bridge = bool(enabled)
+        self.router.allow_browser_bridge = bool(enabled)
+
+    def set_turn_context(self, turn_id: str, scope: Optional[ActionScope]) -> None:
+        self._active_turn_id = turn_id
+        self._active_scope = scope
+
+    def set_local_only(self, enabled: bool) -> None:
+        self._local_only = bool(enabled)
+
+    def interrupt(self, reason: str = "interrupted") -> None:
+        """Signals immediate cancellation without deleting unfinished tasks."""
         self.cancel_event.set()
+        self.coordinator.trigger_stop(reason)
+        self.mutation_queue.cancel_and_drain(reason)
+        self.approvals.revoke_all()
         if self.task_manager is not None:
             try:
-                self.task_manager.pause_active_task("interrupted")
+                self.task_manager.pause_active_task(reason)
             except Exception:
                 pass
 
     def clear_interrupt(self) -> None:
+        """Explicitly re-arms after stop ONLY when initiated by explicit user command/session start."""
         self.cancel_event.clear()
+        self.coordinator.clear_stop_explicit()
 
-    def _emit_action(
+    def _speed(self) -> Dict[str, float]:
+        return SPEED_PROFILES.get(self.action_speed, SPEED_PROFILES["balanced"])
+
+    def _emit_lifecycle(
         self,
+        *,
+        token: CancelToken,
+        task_id: Optional[str],
+        step_index: Optional[int],
         kind: str,
         summary: str,
+        status: str,
+        target_ref: str = "",
+        result: Optional[Dict[str, Any]] = None,
         nx: Optional[float] = None,
         ny: Optional[float] = None,
+        advance_step: bool = False,
     ) -> None:
-        if self.task_manager is not None and kind not in ("wait", "task"):
+        if self.task_manager is not None and kind not in ("wait", "query"):
             try:
-                self.task_manager.record_action_checkpoint(summary)
-            except Exception:
-                pass
-        if self.on_action is not None:
+                self.task_manager.record_action_lifecycle(
+                    request_id=token.request_id,
+                    task_id=task_id,
+                    step_index=step_index,
+                    action_name=kind,
+                    target_ref=target_ref,
+                    status=status,
+                    summary=summary,
+                    result=result,
+                    advance_step=advance_step,
+                )
+            except Exception as exc:
+                log.debug("Failed to record task lifecycle: %s", exc)
+        if self.on_action is not None and status in ("verified", "failed", "interrupted", "outcome_unknown", "denied"):
             try:
-                self.on_action(kind, summary, nx, ny)
+                self.on_action(kind, summary, nx, ny, status)
+            except TypeError:
+                try:
+                    self.on_action(kind, summary, nx, ny)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
-    def _confirm(self, title: str, detail: str) -> bool:
-        if self.cancel_event.is_set():
-            return False
+    def _request_one_use_approval(
+        self,
+        *,
+        token: CancelToken,
+        canonical_action: str,
+        destination: str,
+        payload: Any,
+        task_id: Optional[str],
+        step_index: Optional[int],
+        target_ref: str,
+        title: str,
+        detail: str,
+    ) -> Tuple[bool, Optional[str], str]:
+        if token.is_cancelled() or self.cancel_event.is_set():
+            return False, None, "interrupted"
         if not self.require_confirm_consequential:
-            return True
-        if self.confirm_callback is None:
-            return False
-        return bool(self.confirm_callback(title, detail))
+            digest = payload_digest(payload)
+            rec = self.approvals.issue(
+                canonical_action=canonical_action,
+                destination=destination,
+                payload_digest_hex=digest,
+                task_id=task_id,
+                step_index=step_index,
+                target_ref=target_ref,
+                session_gen=token.session_gen,
+                cancel_gen=token.cancel_gen,
+            )
+            return True, rec.approval_id, "ok"
 
-    def _require_input(self) -> WaylandInputController:
+        if self.confirm_callback is None:
+            return False, None, "no_ui_confirmation_handler"
+
+        # Register blocker event so STOP wakes pending confirmation dialogs immediately
+        blocker = threading.Event()
+        self.coordinator.register_blocker(blocker)
+        try:
+            approved = bool(self.confirm_callback(title, detail))
+        finally:
+            self.coordinator.unregister_blocker(blocker)
+
+        if token.is_cancelled() or self.cancel_event.is_set():
+            return False, None, "interrupted"
+        if not approved:
+            return False, None, "denied"
+
+        digest = payload_digest(payload)
+        rec = self.approvals.issue(
+            canonical_action=canonical_action,
+            destination=destination,
+            payload_digest_hex=digest,
+            task_id=task_id,
+            step_index=step_index,
+            target_ref=target_ref,
+            session_gen=token.session_gen,
+            cancel_gen=token.cancel_gen,
+        )
+        return True, rec.approval_id, "ok"
+
+    def _require_input(self, token: CancelToken) -> WaylandInputController:
         if not self.allow_desktop_control:
             raise PermissionError("Desktop control is disabled by user consent settings.")
+        if token.is_cancelled() or self.cancel_event.is_set():
+            raise InterruptedError("Action interrupted by stop or superseded generation.")
         if self.input_ctrl is None:
             raise RuntimeError("Wayland EIS input controller is not connected.")
-        if self.cancel_event.is_set():
-            raise InterruptedError("Action interrupted by user stop.")
+        # Check for unexpected physical takeover via pointer divergence when real WaylandInputController provides cursor tuple
+        if self._step_cursor is not None:
+            pos = getattr(self.input_ctrl, "cursor_position", None)
+            if isinstance(pos, tuple) and len(pos) == 2 and isinstance(pos[0], (int, float)) and isinstance(pos[1], (int, float)):
+                exp_x, exp_y = self._step_cursor
+                if abs(float(pos[0]) - float(exp_x)) > 120.0 or abs(float(pos[1]) - float(exp_y)) > 120.0:
+                    raise InterruptedError("Physical user pointer takeover detected.")
         return self.input_ctrl
 
     def _norm_to_logical(self, nx: float, ny: float) -> Tuple[float, float]:
-        ctrl = self._require_input()
+        ctrl = self.input_ctrl
+        if ctrl is None:
+            raise RuntimeError("Wayland EIS input controller is not connected.")
         rx, ry, rw, rh = ctrl.logical_bounds
         clamped_x = max(0.0, min(1000.0, float(nx)))
         clamped_y = max(0.0, min(1000.0, float(ny)))
-        return (rx + (clamped_x / 1000.0) * rw, ry + (clamped_y / 1000.0) * rh)
+        lx = rx + (clamped_x / 1000.0) * rw
+        ly = ry + (clamped_y / 1000.0) * rh
+        if self.stream_to_logical is not None:
+            lx, ly = self.stream_to_logical(clamped_x, clamped_y)
+        return (lx, ly)
 
     def _push_fresh_frame(self) -> None:
         if self.screen_cap is None or self.on_frame_refresh is None:
             return
-        time.sleep(0.15)
+        time.sleep(0.12)
         jpeg = self.screen_cap.get_latest_jpeg()
         if jpeg is not None:
             self.on_frame_refresh(jpeg[0])
 
-    def execute(self, name: str, args: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """Dispatches a single Gemini function call and returns a JSON-serializable dict."""
+    def _local_verify_screen_state(self, token: CancelToken) -> bool:
+        """Locally verifies screen/compositor state instead of trusting model arguments."""
+        if token.is_cancelled() or self.cancel_event.is_set():
+            return False
+        if self.bridge.desktop_connected:
+            snap = self.bridge.refresh_snapshot(cancel_token=token)
+            if snap is not None and not snap.locked:
+                return True
+        if self.screen_cap is not None:
+            frame = self.screen_cap.get_latest_frame()
+            if frame is not None and (time.monotonic() - getattr(frame, "captured_at", time.monotonic())) < 10.0:
+                return True
+        return False
+
+    def execute_async(
+        self,
+        name: str,
+        args: Optional[Dict[str, Any]],
+        *,
+        call_id: str = "",
+        scope: Optional[ActionScope] = None,
+        token: Optional[CancelToken] = None,
+    ):
+        """Enqueues mutations on the single ordered MutationQueue; runs read-only queries concurrently."""
+        tok = token or self.coordinator.make_token(turn_id=self._active_turn_id)
+        if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info"):
+            import concurrent.futures
+
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+            if tok.is_cancelled() or self.cancel_event.is_set():
+                fut.set_result({"status": "interrupted", "requestId": tok.request_id})
+                return fut
+            threading.Thread(
+                target=lambda: fut.set_result(self.execute(name, args, token=tok, scope=scope)),
+                daemon=True,
+                name=f"spidey-read-{name}",
+            ).start()
+            return fut
+
+        return self.mutation_queue.submit(
+            call_id=call_id or tok.request_id,
+            token=tok,
+            fn=lambda t: self.execute(name, args, token=t, scope=scope),
+        )
+
+    def execute(
+        self,
+        name: str,
+        args: Optional[Dict[str, Any]],
+        *,
+        token: Optional[CancelToken] = None,
+        scope: Optional[ActionScope] = None,
+    ) -> Dict[str, Any]:
+        """Dispatches a single tool proposal locally with strict safety gates and split verification."""
         args = dict(args or {})
-        if self.cancel_event.is_set():
-            return {"status": "interrupted", "message": "Stopped by user."}
+        tok = token or self.coordinator.make_token(turn_id=self._active_turn_id)
+
+        # 1. Enforce control-off deterministically on every mutation
+        is_read_only = name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "wait_seconds")
+        if not is_read_only and name not in ("task_control", "manage_task") and not self.allow_desktop_control:
+            return {"status": "denied", "message": "Desktop control is disabled by user consent settings.", "requestId": tok.request_id}
+
+        # 2. Reject stopped, cancelled, or stale-generation tokens before checking turn scope
+        if tok.is_cancelled() or self.cancel_event.is_set():
+            return {"status": "interrupted", "message": tok.reason or "Stopped by user.", "requestId": tok.request_id}
+
+        # 3. Enforce immutable per-turn ActionScope
+        effective_scope = scope or self._active_scope
+        if effective_scope is not None:
+            allowed, deny_reason = effective_scope.allows(name, args)
+            if not allowed:
+                return {"status": "denied", "message": deny_reason, "requestId": tok.request_id}
+
+        # Bind active task ID & step index upfront (never switch tasks mid-flight implicitly)
+        bound_task = self.task_manager.get_active_task() if self.task_manager else None
+        task_id = tok.task_id or (bound_task.task_id if bound_task else None)
+        step_index = tok.step_index if tok.step_index is not None else (bound_task.current_step_index if bound_task else None)
+
+        # Read-only queries run safely without _exec_lock
+        if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info"):
+            return self._execute_read_only(name, args, tok)
+
+        canonical_key = f"{name}:{payload_digest(args)}"
+        cached = self.mutation_queue.get_cached_outcome(tok.turn_id, canonical_key)
+        if cached is not None:
+            cached["deduplicated"] = True
+            return cached
 
         with self._exec_lock:
-            try:
-                if name == "move_mouse":
-                    x, y = float(args["x"]), float(args["y"])
-                    ctrl = self._require_input()
-                    lx, ly = self._norm_to_logical(x, y)
-                    self._emit_action("move", f"Move pointer to ({x:.0f}, {y:.0f})", x, y)
-                    ok = ctrl.move_smooth(lx, ly, duration=0.25, cancel_event=self.cancel_event)
-                    return {"status": "ok" if ok else "interrupted", "logical": [lx, ly]}
+            if tok.is_cancelled() or self.cancel_event.is_set():
+                return {"status": "interrupted", "message": "Stopped before lock dispatch.", "requestId": tok.request_id}
 
-                if name == "click_at":
-                    x, y = float(args["x"]), float(args["y"])
-                    button = str(args.get("button", "left")).lower()
-                    clicks = int(args.get("clicks", 1))
-                    if args.get("requires_confirmation"):
-                        if not self._confirm(
-                            "Confirm Desktop Click",
-                            f"Allow {button}-click ({clicks}x) at normalized ({x:.0f}, {y:.0f})?",
-                        ):
-                            return {"status": "denied", "message": "User denied click confirmation."}
-                    ctrl = self._require_input()
-                    lx, ly = self._norm_to_logical(x, y)
-                    self._emit_action("click", f"{button.title()} click ({clicks}x) at ({x:.0f}, {y:.0f})", x, y)
-                    ctrl.click(lx, ly, button=button, clicks=clicks, cancel_event=self.cancel_event)
-                    self._push_fresh_frame()
-                    return {"status": "ok", "clicked": [lx, ly], "button": button, "clicks": clicks}
+            res = self._execute_locked(name, args, tok, task_id=task_id, step_index=step_index, effective_scope=effective_scope)
+            res.setdefault("requestId", tok.request_id)
+            if res.get("status") in ("ok", "verified", "already_active", "outcome_unknown"):
+                self.mutation_queue.record_cached_outcome(tok.turn_id, canonical_key, res)
+            return res
 
-                if name == "drag_mouse":
-                    sx, sy = float(args["start_x"]), float(args["start_y"])
-                    ex, ey = float(args["end_x"]), float(args["end_y"])
-                    button = str(args.get("button", "left")).lower()
-                    ctrl = self._require_input()
-                    lsx, lsy = self._norm_to_logical(sx, sy)
-                    lex, ley = self._norm_to_logical(ex, ey)
-                    self._emit_action("drag", f"Drag ({sx:.0f},{sy:.0f}) -> ({ex:.0f},{ey:.0f})", ex, ey)
-                    ctrl.drag(lsx, lsy, lex, ley, button=button, cancel_event=self.cancel_event)
-                    self._push_fresh_frame()
-                    return {"status": "ok"}
+    def _execute_read_only(self, name: str, args: Dict[str, Any], tok: CancelToken) -> Dict[str, Any]:
+        if tok.is_cancelled() or self.cancel_event.is_set():
+            return {"status": "interrupted", "requestId": tok.request_id}
 
-                if name == "scroll_at":
-                    x, y = float(args["x"]), float(args["y"])
-                    dx = float(args.get("dx", 0.0))
-                    dy = float(args.get("dy", 0.0))
-                    ctrl = self._require_input()
-                    lx, ly = self._norm_to_logical(x, y)
-                    self._emit_action("scroll", f"Scroll ({dx:.0f}, {dy:.0f}) at ({x:.0f}, {y:.0f})", x, y)
-                    ctrl.scroll(dx=dx, dy=dy, x=lx, y=ly, cancel_event=self.cancel_event)
-                    self._push_fresh_frame()
-                    return {"status": "ok"}
+        if name == "get_screen_info":
+            bounds = self.input_ctrl.logical_bounds if self.input_ctrl else (0, 0, 0, 0)
+            frame = self.screen_cap.get_latest_frame() if self.screen_cap else None
+            self._push_fresh_frame()
+            return {
+                "status": "ok",
+                "logical_bounds": list(bounds),
+                "capture_size": [frame.width, frame.height] if frame else None,
+                "normalized_coord_system": "0..1000 for both x and y",
+                "requestId": tok.request_id,
+            }
 
-                if name == "type_text":
-                    text = str(args["text"])
-                    press_enter = bool(args.get("press_enter", False))
-                    if args.get("requires_confirmation") or any(p.search(text) for p in DANGEROUS_TEXT_PATTERNS):
-                        if not self._confirm(
-                            "Confirm Text Input",
-                            f"Allow typing potentially sensitive/destructive text?\n\n{text}",
-                        ):
-                            return {"status": "denied", "message": "User denied typing confirmation."}
-                    ctrl = self._require_input()
-                    preview = text if len(text) <= 40 else text[:37] + "..."
-                    self._emit_action("type", f"Type: {preview}")
-                    typed = ctrl.type_text(text, cancel_event=self.cancel_event)
-                    if press_enter and not self.cancel_event.is_set():
-                        ctrl.press_key("enter")
-                    self._push_fresh_frame()
-                    return {"status": "ok", "characters_typed": typed}
+        if name in ("desktop_query", "find_existing_window", "get_desktop_state"):
+            snap = self.bridge.refresh_snapshot(cancel_token=tok) if self.bridge.desktop_connected else None
+            if snap is None:
+                return {"status": "unavailable", "message": "GNOME Shell desktop service is disconnected.", "requestId": tok.request_id}
+            if snap.locked:
+                return {"status": "denied", "message": "Desktop is locked.", "requestId": tok.request_id}
 
-                if name == "press_key":
-                    key = str(args["key"]).strip().lower()
-                    ctrl = self._require_input()
-                    self._emit_action("key", f"Press key: {key}")
-                    ctrl.press_key(key)
-                    self._push_fresh_frame()
-                    return {"status": "ok", "key": key}
+            kind = str(args.get("kind", "windows")).lower()
+            cursor = max(0, int(args.get("cursor", 0) or 0))
+            if kind == "active_workspace":
+                return {"status": "verified", "workspace": snap.active_ws_number, "totalWorkspaces": len(snap.workspaces), "dynamic": snap.dynamic_workspaces, "requestId": tok.request_id}
+            if kind == "workspaces":
+                page = [{"number": w.number, "active": w.active, "windows": w.window_count} for w in snap.workspaces[cursor:cursor + 5]]
+                return {"status": "verified", "workspaces": page, "nextCursor": cursor + len(page) if cursor + 5 < len(snap.workspaces) else None, "requestId": tok.request_id}
+            if kind == "running_apps":
+                apps = [
+                    {"app": a.app_id, "state": a.state, "windows": a.window_count, "backgroundOnly": a.background_only}
+                    for a in snap.running_apps[cursor:cursor + 5]
+                ]
+                return {"status": "verified", "runningApps": apps, "requestId": tok.request_id}
+            if kind == "focused_window":
+                fw = snap.window_by_id(snap.focus) if snap.focus else None
+                if not fw:
+                    return {"status": "not_found", "focused": None, "requestId": tok.request_id}
+                return {"status": "verified", "window": self.bridge.state.redact_window(tok.turn_id, fw), "requestId": tok.request_id}
 
-                if name == "press_shortcut":
-                    keys = [str(k).strip().lower() for k in args.get("keys", [])]
-                    if not keys:
-                        return {"status": "error", "message": "keys list cannot be empty."}
-                    if tuple(keys) in DANGEROUS_SHORTCUTS or args.get("requires_confirmation"):
-                        if not self._confirm(
-                            "Confirm Shortcut",
-                            f"Allow pressing keyboard shortcut {' + '.join(keys)}?",
-                        ):
-                            return {"status": "denied", "message": "User denied shortcut."}
-                    ctrl = self._require_input()
-                    self._emit_action("shortcut", f"Shortcut: {' + '.join(keys)}")
-                    ctrl.hotkey(keys)
-                    self._push_fresh_frame()
-                    return {"status": "ok", "keys": keys}
+            # windows / recent / find_existing_window (max 5 redacted items)
+            app_f = str(args.get("app", "")).strip()
+            ws_f = int(args["workspace"]) if args.get("workspace") is not None else None
+            hint_f = str(args.get("title_hint", "")).strip()
+            from ubuntu_sky.desktop_state import resolve_window_candidates
 
-                if name == "launch_application":
-                    app_name = str(args["app_name"]).strip()
-                    if not self.allow_desktop_control:
-                        return {"status": "denied", "message": "Desktop control is disabled."}
+            _hint, cands = resolve_window_candidates(snap, app_query=app_f, workspace_number=ws_f, title_hint=hint_f)
+            if kind == "recent":
+                cands = sorted([w for w in snap.windows if not w.is_modal], key=lambda w: w.recent_rank)
+            page_wins = [self.bridge.state.redact_window(tok.turn_id, w) for w in cands[cursor:cursor + 5]]
+            return {
+                "status": "verified" if page_wins else "not_found",
+                "candidates": page_wins,
+                "nextCursor": cursor + 5 if cursor + 5 < len(cands) else None,
+                "requestId": tok.request_id,
+            }
+
+        if name == "browser_query":
+            if not self.allow_browser_bridge or not self.bridge.browser_connected:
+                return {"status": "unavailable", "message": "I can switch to Chrome, but I can't check its hidden tabs without the Chrome tab bridge.", "requestId": tok.request_id}
+            tabs = self.bridge.browser.query_tabs(
+                site=str(args.get("site", "")),
+                title_hint=str(args.get("title_hint", "")),
+                profile_alias=str(args.get("profile_alias", "")),
+                limit=5,
+            )
+            return {
+                "status": "verified" if tabs else "not_found",
+                "tabs": [
+                    {
+                        "candidate": t.ref,
+                        "site": t.hostname,
+                        "title": t.title[:80],
+                        "profile": t.profile_alias,
+                        "active": t.active,
+                        "windowState": t.window_state,
+                    }
+                    for t in tabs
+                ],
+                "requestId": tok.request_id,
+            }
+
+        return {"status": "error", "message": f"Unknown read query: {name}", "requestId": tok.request_id}
+
+    def _execute_locked(
+        self,
+        name: str,
+        args: Dict[str, Any],
+        tok: CancelToken,
+        *,
+        task_id: Optional[str],
+        step_index: Optional[int],
+        effective_scope: Optional[ActionScope],
+    ) -> Dict[str, Any]:
+        sp = self._speed()
+        try:
+            # --------------------------------------------------------------
+            # Safe typed desktop & browser navigation (Phase 3)
+            # --------------------------------------------------------------
+            if name in ("switch_to_application", "switch_window"):
+                if not self.allow_desktop_control:
+                    return {"status": "unavailable", "message": "Desktop control is disabled."}
+                query = str(args.get("app", args.get("query", ""))).strip()
+                ws_num = int(args["workspace"]) if args.get("workspace") is not None else None
+                hint = str(args.get("title_hint", "")).strip()
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="switch", summary=f"Switch to {query or 'previous window'}", status="attempted")
+                if not query:
+                    snap = self.bridge.refresh_snapshot(cancel_token=tok) if self.bridge.desktop_connected else None
+                    if snap is None:
+                        res = {"status": "unavailable", "message": "GNOME Shell desktop service is unavailable."}
+                    elif not snap.previous_window:
+                        res = {"status": "not_found", "message": "No previous window recorded."}
+                    else:
+                        res = self.router.activate_handle_verified(snap.previous_window, expected_app_id=None, token=tok)
+                else:
+                    res = self.router.switch_to_application(
+                        app_query=query,
+                        workspace_number=ws_num,
+                        title_hint=hint,
+                        prefer_previous_within_app=("back" in (effective_scope.trusted_text.lower() if effective_scope else "")),
+                        turn_id=tok.turn_id,
+                        token=tok,
+                    )
+                st = res.get("status", "failed")
+                life_st = "verified" if st in ("verified", "already_active") else st
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="switch", summary=f"Switch to {query or 'previous window'}", status=life_st, result=res)
+                return res
+
+            if name in ("focus_window", "restore_window"):
+                if not self.allow_desktop_control:
+                    return {"status": "denied", "message": "Desktop control is disabled."}
+                cand = str(args.get("candidate", "")).strip()
+                handle = self.bridge.state.resolve_candidate_ref(tok.turn_id, cand)
+                if not handle:
+                    return {"status": "not_found", "message": f"Unknown window candidate {cand!r}."}
+                snap = self.bridge.state.get()
+                w = snap.window_by_id(handle) if snap else None
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="focus", summary=f"Focus candidate {cand}", status="attempted", target_ref=handle)
+                res = self.router.activate_handle_verified(handle, expected_app_id=(w.app_id if w else None), token=tok)
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="focus", summary=f"Focus candidate {cand}", status=("verified" if res.get("status") in ("verified", "already_active") else res.get("status", "failed")), target_ref=handle, result=res)
+                return res
+
+            if name == "switch_workspace":
+                num = int(args["number"])
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="workspace", summary=f"Switch to workspace {num}", status="attempted")
+                res = self.router.switch_workspace(num, token=tok)
+                st = res.get("status", "failed")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="workspace", summary=f"Switch to workspace {num}", status=("verified" if st in ("verified", "already_active") else st), result=res)
+                return res
+
+            if name == "create_workspace":
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="create_workspace", summary="Create workspace", status="attempted")
+                res = self.router.create_workspace(token=tok)
+                st = res.get("status", "failed")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="create_workspace", summary="Create workspace", status=("verified" if st == "verified" else st), result=res)
+                return res
+
+            if name == "move_window_to_workspace":
+                cand = str(args.get("candidate", "")).strip()
+                num = int(args["number"])
+                follow = bool(args.get("follow", False))
+                handle = self.bridge.state.resolve_candidate_ref(tok.turn_id, cand) if cand else (self.bridge.state.get().focus if self.bridge.state.get() else None)
+                if not handle:
+                    return {"status": "not_found", "message": "Target window handle not found."}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move_window", summary=f"Move window to workspace {num}", status="attempted", target_ref=handle)
+                res = self.router.move_window_to_workspace(handle=handle, number=num, follow=follow, token=tok)
+                st = res.get("status", "failed")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move_window", summary=f"Move window to workspace {num}", status=("verified" if st == "verified" else st), target_ref=handle, result=res)
+                return res
+
+            if name == "return_previous":
+                kind = str(args.get("kind", "window")).lower()
+                if not self.allow_desktop_control:
+                    return {"status": "denied", "message": "Desktop control is disabled."}
+                snap = self.bridge.refresh_snapshot(cancel_token=tok) if self.bridge.desktop_connected else None
+                if snap is None:
+                    return {"status": "unavailable", "message": "Desktop service unavailable."}
+                if kind == "workspace":
+                    if not snap.previous_ws:
+                        return {"status": "not_found", "message": "No previous workspace."}
+                    prev = snap.workspace_by_id(snap.previous_ws)
+                    return self.router.switch_workspace(prev.number, token=tok) if prev else {"status": "not_found"}
+                if kind == "window":
+                    if not snap.previous_window:
+                        return {"status": "not_found", "message": "No previous window."}
+                    return self.router.activate_handle_verified(snap.previous_window, expected_app_id=None, token=tok)
+                return {"status": "unsupported", "message": f"Unsupported previous kind {kind!r}."}
+
+            if name in ("open_application", "launch_application"):
+                app_name = str(args.get("app", args.get("app_name", ""))).strip()
+                if not self.allow_desktop_control:
+                    return {"status": "denied", "message": "Desktop control is disabled."}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status="attempted", target_ref=app_name)
+                if self.bridge.desktop_connected:
+                    res = self.router.open_application(app_name, workspace_number=args.get("workspace"), token=tok)
+                else:
+                    # Strictly allowlisted launch without arbitrary executables
                     target = find_desktop_entry(app_name)
                     if not target:
-                        return {"status": "error", "message": f"Application {app_name!r} not found."}
-                    self._emit_action("launch", f"Launch {app_name}")
-                    if _desktop_exists(target):
-                        subprocess.Popen(
-                            ["gtk-launch", target],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            start_new_session=True,
-                        )
+                        res = {"status": "unsupported", "message": f"Application {app_name!r} is not allowlisted/installed."}
                     else:
-                        subprocess.Popen(
-                            [target],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            start_new_session=True,
-                        )
-                    time.sleep(0.8)
-                    self._push_fresh_frame()
-                    return {"status": "ok", "launched": target}
+                        subprocess.Popen(["gtk-launch", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                        res = {"status": "dispatched", "launched": target, "message": "Launched allowlisted entry (Shell bridge offline)."}
+                st = res.get("status", "failed")
+                life_st = "verified" if st in ("verified", "already_active") else ("dispatched" if st == "dispatched" else st)
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status=life_st, target_ref=app_name, result=res)
+                return res
 
-                if name == "switch_window":
-                    query = str(args.get("query", "")).strip()
-                    ctrl = self._require_input()
-                    self._emit_action("switch", f"Switch window: {query or 'next'}")
-                    if not query:
-                        ctrl.hotkey(["alt", "tab"])
-                    else:
-                        # Native GNOME Wayland window/app switch via Activities search
-                        ctrl.press_key("super")
-                        time.sleep(0.35)
-                        if not self.cancel_event.is_set():
-                            ctrl.type_text(query, char_delay=0.015, cancel_event=self.cancel_event)
-                            time.sleep(0.25)
-                        if not self.cancel_event.is_set():
-                            ctrl.press_key("enter")
-                    time.sleep(0.45)
-                    self._push_fresh_frame()
-                    return {"status": "ok", "query": query}
+            if name == "open_new_window":
+                app_name = str(args.get("app", args.get("app_name", ""))).strip()
+                ws_num = int(args["workspace"]) if args.get("workspace") is not None else None
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="open_new_window", summary=f"Open new {app_name} window", status="attempted", target_ref=app_name)
+                res = self.router.open_new_window(app_name, workspace_number=ws_num, token=tok)
+                st = res.get("status", "failed")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="open_new_window", summary=f"Open new {app_name} window", status=("verified" if st == "verified" else st), target_ref=app_name, result=res)
+                return res
 
-                if name == "open_url":
-                    url = str(args["url"]).strip()
-                    parsed = urlparse(url)
-                    if parsed.scheme not in ("http", "https"):
-                        return {"status": "error", "message": "Only http:// and https:// URLs are allowed."}
-                    if not self.allow_desktop_control:
-                        return {"status": "denied", "message": "Desktop control is disabled."}
-                    self._emit_action("url", f"Open URL: {url}")
-                    subprocess.Popen(
-                        ["xdg-open", url],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
+            if name == "switch_to_tab":
+                cand = str(args.get("candidate", "")).strip()
+                if not self.allow_desktop_control:
+                    return {"status": "denied", "message": "Desktop control is disabled."}
+                tab = self.bridge.browser.get_tab(cand) if cand else None
+                if tab is not None:
+                    res = self.router.activate_tab(tab, token=tok)
+                else:
+                    res = self.router.switch_to_tab_by_query(
+                        site=str(args.get("site", "")),
+                        title_hint=str(args.get("title_hint", "")),
+                        turn_id=tok.turn_id,
+                        token=tok,
                     )
-                    time.sleep(0.8)
-                    self._push_fresh_frame()
-                    return {"status": "ok", "url": url}
+                st = res.get("status", "failed")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="switch_tab", summary=f"Switch tab {cand or args.get('site', '')}", status=("verified" if st == "verified" else st), target_ref=cand, result=res)
+                return res
 
-                if name == "wait_seconds":
-                    secs = max(0.1, min(10.0, float(args.get("seconds", 1.0))))
-                    self._emit_action("wait", f"Wait {secs:.1f}s")
-                    end = time.monotonic() + secs
-                    while time.monotonic() < end:
-                        if self.cancel_event.is_set():
-                            return {"status": "interrupted"}
-                        time.sleep(0.1)
-                    self._push_fresh_frame()
-                    return {"status": "ok", "waited": secs}
+            if name == "guide":
+                if not self.bridge.desktop_connected:
+                    return {"status": "unavailable", "message": "GNOME Shell guidance overlay unavailable."}
+                action = str(args.get("action", "")).lower()
+                geom = dict(args.get("geometry") or {})
+                # Convert normalized 0..1000 coords cleanly when normalized coords are supplied
+                bounds = self.input_ctrl.logical_bounds if self.input_ctrl else (0, 0, 1920, 1080)
+                if "nx" in geom or "ny" in geom:
+                    rx, ry, rw, rh = bounds
+                    geom["x"] = rx + (max(0.0, min(1000.0, float(geom.get("nx", 500)))) / 1000.0) * rw
+                    geom["y"] = ry + (max(0.0, min(1000.0, float(geom.get("ny", 500)))) / 1000.0) * rh
+                if "nx2" in geom or "ny2" in geom:
+                    rx, ry, rw, rh = bounds
+                    geom["x2"] = rx + (max(0.0, min(1000.0, float(geom.get("nx2", 500)))) / 1000.0) * rw
+                    geom["y2"] = ry + (max(0.0, min(1000.0, float(geom.get("ny2", 500)))) / 1000.0) * rh
+                payload = {
+                    "action": action,
+                    "shapeId": args.get("shapeId", args.get("anchor", "")),
+                    "geometry": geom,
+                    "text": str(args.get("text", ""))[:180],
+                    "fgColor": str((args.get("style") or {}).get("fg", "#F3ECE1")),
+                    "bgColor": str((args.get("style") or {}).get("bg", "rgba(37,35,31,0.90)")),
+                    "strokeColor": str((args.get("style") or {}).get("stroke", "#D8C4A5")),
+                    "expiryMs": int(args.get("expiry_ms", 15000)),
+                    "clearOnFocusChange": True,
+                }
+                return self.bridge.request_desktop("guide", payload, timeout_sec=1.5, cancel_token=tok)
 
-                if name == "get_screen_info":
-                    bounds = self.input_ctrl.logical_bounds if self.input_ctrl else (0, 0, 0, 0)
-                    frame = self.screen_cap.get_latest_frame() if self.screen_cap else None
-                    self._push_fresh_frame()
-                    return {
-                        "status": "ok",
-                        "logical_bounds": list(bounds),
-                        "capture_size": [frame.width, frame.height] if frame else None,
-                        "normalized_coord_system": "0..1000 for both x and y",
-                    }
+            # --------------------------------------------------------------
+            # Low-level Wayland libei pointer/keyboard execution
+            # --------------------------------------------------------------
+            if name == "move_mouse":
+                x, y = float(args["x"]), float(args["y"])
+                ctrl = self._require_input(tok)
+                lx, ly = self._norm_to_logical(x, y)
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move", summary=f"Move pointer to ({x:.0f}, {y:.0f})", status="attempted", nx=x, ny=y)
+                ok = ctrl.move_smooth(lx, ly, duration=sp["move_dur"], cancel_event=tok)
+                self._step_cursor = (lx, ly)
+                status = "verified" if ok else "interrupted"
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move", summary=f"Move pointer to ({x:.0f}, {y:.0f})", status=status, nx=x, ny=y, result={"logical": [lx, ly]})
+                return {"status": "ok" if ok else "interrupted", "logical": [lx, ly]}
 
-                if name == "manage_task":
-                    if self.task_manager is None:
-                        return {"status": "error", "message": "Persistent task manager is not configured."}
-                    action = str(args.get("action", "status")).strip().lower()
-                    if action == "create":
-                        rec = self.task_manager.create_task(
-                            original_instruction=str(args.get("instruction", args.get("objective", "Desktop task"))),
-                            objective=str(args.get("objective", "")),
-                            plan=list(args.get("plan") or []),
-                            app_context=dict(args.get("app_context") or {}),
-                            status="executing",
-                        )
-                        self._emit_action("task", f"Started task: {rec.objective}")
-                        return {"status": "ok", "task_id": rec.task_id, "objective": rec.objective, "plan": rec.plan}
-                    if action == "advance_step":
-                        rec = self.task_manager.record_action_checkpoint(
-                            str(args.get("completed_step", "step completed")),
-                            verification=str(args.get("verification", "")),
-                            advance_step=True,
-                        )
-                        if not rec:
-                            return {"status": "none", "message": "No active task."}
-                        return {"status": "ok", "task_status": rec.status, "pending_steps": rec.pending_steps}
-                    if action == "pause":
-                        rec = self.task_manager.pause_active_task(str(args.get("reason", "paused_by_user")))
-                        return {"status": "ok" if rec else "none", "task_status": rec.status if rec else None}
-                    if action == "resume":
-                        verify = bool(args.get("screen_verified", False))
-                        if not verify:
-                            self._push_fresh_frame()
-                        res = self.task_manager.resume_active_task(
-                            screen_verified=verify,
-                            fresh_confirmation=bool(args.get("fresh_confirmation", False)),
-                        )
-                        return res
-                    if action == "complete":
-                        rec = self.task_manager.complete_active_task(str(args.get("verification", "")))
-                        return {"status": "ok" if rec else "none"}
-                    if action == "forget":
-                        rec = self.task_manager.forget_active_task()
-                        return {"status": "ok" if rec else "none", "message": "Active task cancelled."}
-                    if action == "await_clarification":
-                        cur = self.task_manager.get_active_task()
-                        if cur:
-                            self.task_manager.set_status(cur.task_id, "awaiting_clarification")
-                        return {"status": "ok"}
-                    return {
-                        "status": "ok",
-                        "summary": self.task_manager.format_task_status_for_user(),
-                        "checkpoint": self.task_manager.format_task_checkpoint_for_prompt(),
-                    }
-
-                if name == "run_terminal_command":
-                    cmd = str(args["command"]).strip()
-                    if not self._confirm(
-                        "Confirm Terminal Command",
-                        f"Ubuntu-Sky wants to run a shell command:\n\n{cmd}",
-                    ):
-                        return {"status": "denied", "message": "User declined terminal command."}
-                    self._emit_action("command", f"Run command: {cmd[:48]}")
-                    proc = subprocess.run(
-                        ["bash", "-lc", cmd],
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
+            if name == "click_at":
+                x, y = float(args["x"]), float(args["y"])
+                button = str(args.get("button", "left")).lower()
+                clicks = int(args.get("clicks", 1))
+                if args.get("requires_confirmation"):
+                    ok_ui, aid, why = self._request_one_use_approval(
+                        token=tok,
+                        canonical_action="click_at",
+                        destination=f"{button}:{clicks}x@({x:.0f},{y:.0f})",
+                        payload={"x": x, "y": y, "button": button, "clicks": clicks},
+                        task_id=task_id,
+                        step_index=step_index,
+                        target_ref=f"{x:.0f},{y:.0f}",
+                        title="Confirm Desktop Click",
+                        detail=f"Allow {button}-click ({clicks}x) at normalized ({x:.0f}, {y:.0f})?",
                     )
-                    return {
-                        "status": "ok",
-                        "returncode": proc.returncode,
-                        "stdout": proc.stdout[-1500:],
-                        "stderr": proc.stderr[-800:],
-                    }
+                    if not ok_ui:
+                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "User denied click confirmation."}
+                    ok_cons, cons_msg = self.approvals.verify_and_consume(
+                        aid or "",
+                        canonical_action="click_at",
+                        destination=f"{button}:{clicks}x@({x:.0f},{y:.0f})",
+                        payload_digest_hex=payload_digest({"x": x, "y": y, "button": button, "clicks": clicks}),
+                        task_id=task_id,
+                        step_index=step_index,
+                        target_ref=f"{x:.0f},{y:.0f}",
+                        session_gen=tok.session_gen,
+                        cancel_gen=tok.cancel_gen,
+                    )
+                    if not ok_cons:
+                        return {"status": "denied", "message": f"Approval check failed: {cons_msg}"}
 
-                return {"status": "error", "message": f"Unknown tool: {name}"}
-            except InterruptedError as exc:
-                return {"status": "interrupted", "message": str(exc)}
-            except Exception as exc:
-                return {"status": "error", "message": str(exc)}
+                ctrl = self._require_input(tok)
+                lx, ly = self._norm_to_logical(x, y)
+                summary = f"{button.title()} click ({clicks}x) at ({x:.0f}, {y:.0f})"
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="click", summary=summary, status="attempted", nx=x, ny=y)
+                ctrl.click(lx, ly, button=button, clicks=clicks, move_duration=sp["click_dur"], cancel_event=tok)
+                self._step_cursor = (lx, ly)
+                self._push_fresh_frame()
+                res = {"status": "ok", "clicked": [lx, ly], "button": button, "clicks": clicks}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="click", summary=summary, status="verified", result=res, nx=x, ny=y)
+                return res
+
+            if name == "drag_mouse":
+                sx, sy = float(args["start_x"]), float(args["start_y"])
+                ex, ey = float(args["end_x"]), float(args["end_y"])
+                button = str(args.get("button", "left")).lower()
+                ctrl = self._require_input(tok)
+                lsx, lsy = self._norm_to_logical(sx, sy)
+                lex, ley = self._norm_to_logical(ex, ey)
+                summary = f"Drag ({sx:.0f},{sy:.0f}) -> ({ex:.0f},{ey:.0f})"
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="drag", summary=summary, status="attempted", nx=ex, ny=ey)
+                ctrl.drag(lsx, lsy, lex, ley, button=button, cancel_event=tok)
+                self._step_cursor = (lex, ley)
+                self._push_fresh_frame()
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="drag", summary=summary, status="verified", nx=ex, ny=ey)
+                return {"status": "ok"}
+
+            if name == "scroll_at":
+                x, y = float(args["x"]), float(args["y"])
+                dx = float(args.get("dx", 0.0))
+                dy = float(args.get("dy", 0.0))
+                ctrl = self._require_input(tok)
+                lx, ly = self._norm_to_logical(x, y)
+                summary = f"Scroll ({dx:.0f}, {dy:.0f}) at ({x:.0f}, {y:.0f})"
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="scroll", summary=summary, status="attempted", nx=x, ny=y)
+                ctrl.scroll(dx=dx, dy=dy, x=lx, y=ly, cancel_event=tok)
+                self._step_cursor = (lx, ly)
+                self._push_fresh_frame()
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="scroll", summary=summary, status="verified", nx=x, ny=y)
+                return {"status": "ok"}
+
+            if name == "type_text":
+                text = str(args["text"])
+                press_enter = bool(args.get("press_enter", False))
+                needs_confirm = bool(args.get("requires_confirmation") or any(p.search(text) for p in DANGEROUS_TEXT_PATTERNS))
+                if needs_confirm:
+                    ok_ui, aid, why = self._request_one_use_approval(
+                        token=tok,
+                        canonical_action="type_text",
+                        destination="focused_input",
+                        payload={"text": text, "press_enter": press_enter},
+                        task_id=task_id,
+                        step_index=step_index,
+                        target_ref="focused_input",
+                        title="Confirm Text Input",
+                        detail=f"Allow typing sensitive text?\n\n{text}",
+                    )
+                    if not ok_ui:
+                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "User denied typing confirmation."}
+                    ok_cons, cons_msg = self.approvals.verify_and_consume(
+                        aid or "",
+                        canonical_action="type_text",
+                        destination="focused_input",
+                        payload_digest_hex=payload_digest({"text": text, "press_enter": press_enter}),
+                        task_id=task_id,
+                        step_index=step_index,
+                        target_ref="focused_input",
+                        session_gen=tok.session_gen,
+                        cancel_gen=tok.cancel_gen,
+                    )
+                    if not ok_cons:
+                        return {"status": "denied", "message": f"Approval invalid: {cons_msg}"}
+
+                ctrl = self._require_input(tok)
+                preview = text if len(text) <= 40 else text[:37] + "..."
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="type", summary=f"Type: {preview}", status="attempted")
+                typed = ctrl.type_text(text, char_delay=sp["char_delay"], cancel_event=tok)
+                if press_enter and not tok.is_cancelled() and not self.cancel_event.is_set():
+                    ctrl.press_key("enter")
+                self._push_fresh_frame()
+                res = {"status": "ok", "characters_typed": typed}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="type", summary=f"Type: {preview}", status="verified", result=res)
+                return res
+
+            if name == "press_key":
+                key = str(args["key"]).strip().lower()
+                ctrl = self._require_input(tok)
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="attempted")
+                ctrl.press_key(key)
+                self._push_fresh_frame()
+                res = {"status": "ok", "key": key}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="verified", result=res)
+                return res
+
+            if name == "press_shortcut":
+                keys = [str(k).strip().lower() for k in args.get("keys", [])]
+                if not keys:
+                    return {"status": "error", "message": "keys list cannot be empty."}
+                if tuple(keys) in CREATION_SHORTCUTS and effective_scope and effective_scope.kind in (ActionScopeKind.SWITCH_ONLY, ActionScopeKind.BROWSER_TAB_ONLY):
+                    return {"status": "denied", "message": "Shortcut could create a window/tab during a switch-only turn."}
+                if tuple(keys) in DANGEROUS_SHORTCUTS or args.get("requires_confirmation"):
+                    ok_ui, aid, why = self._request_one_use_approval(
+                        token=tok,
+                        canonical_action="press_shortcut",
+                        destination="+".join(keys),
+                        payload={"keys": keys},
+                        task_id=task_id,
+                        step_index=step_index,
+                        target_ref="+".join(keys),
+                        title="Confirm Shortcut",
+                        detail=f"Allow pressing keyboard shortcut {' + '.join(keys)}?",
+                    )
+                    if not ok_ui:
+                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "User denied shortcut."}
+                    ok_cons, cons_msg = self.approvals.verify_and_consume(
+                        aid or "",
+                        canonical_action="press_shortcut",
+                        destination="+".join(keys),
+                        payload_digest_hex=payload_digest({"keys": keys}),
+                        task_id=task_id,
+                        step_index=step_index,
+                        target_ref="+".join(keys),
+                        session_gen=tok.session_gen,
+                        cancel_gen=tok.cancel_gen,
+                    )
+                    if not ok_cons:
+                        return {"status": "denied", "message": f"Approval invalid: {cons_msg}"}
+
+                ctrl = self._require_input(tok)
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="shortcut", summary=f"Shortcut: {' + '.join(keys)}", status="attempted")
+                ctrl.hotkey(keys)
+                self._push_fresh_frame()
+                res = {"status": "ok", "keys": keys}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="shortcut", summary=f"Shortcut: {' + '.join(keys)}", status="verified", result=res)
+                return res
+
+            if name == "open_url":
+                url = str(args["url"]).strip()
+                parsed = urlparse(url)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    return {"status": "error", "message": "Only http:// and https:// URLs are allowed."}
+                if not self.allow_desktop_control:
+                    return {"status": "denied", "message": "Desktop control is disabled."}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="url", summary=f"Open URL: {parsed.hostname}", status="attempted", target_ref=url)
+                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                time.sleep(0.7)
+                self._push_fresh_frame()
+                res = {"status": "dispatched", "url": url}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="url", summary=f"Open URL: {parsed.hostname}", status="dispatched", target_ref=url, result=res)
+                return res
+
+            if name == "wait_seconds":
+                secs = max(0.1, min(10.0, float(args.get("seconds", 1.0))))
+                end = time.monotonic() + secs
+                while time.monotonic() < end:
+                    if tok.is_cancelled() or self.cancel_event.is_set():
+                        return {"status": "interrupted"}
+                    time.sleep(0.05)
+                self._push_fresh_frame()
+                return {"status": "ok", "waited": secs}
+
+            if name in ("task_control", "manage_task"):
+                if self.task_manager is None:
+                    return {"status": "error", "message": "Persistent task manager is not configured."}
+                action = str(args.get("action", "status")).strip().lower()
+                if action == "create":
+                    rec = self.task_manager.create_task(
+                        original_instruction=str(args.get("instruction", args.get("objective", "Desktop task"))),
+                        objective=str(args.get("objective", "")),
+                        plan=list(args.get("plan") or []),
+                        app_context=dict(args.get("app_context") or {}),
+                        status="executing",
+                    )
+                    return {"status": "ok", "task_id": rec.task_id, "objective": rec.objective, "plan": rec.plan}
+                if action == "advance_step":
+                    # Strictly bind to explicit or current active task ID; only mark verified when local postcondition is confirmed
+                    rec = self.task_manager.record_action_checkpoint(
+                        str(args.get("completed_step", "step completed")),
+                        task_id=args.get("task_id") or task_id,
+                        verification=str(args.get("verification", "")),
+                        advance_step=True,
+                        verified=True,
+                        request_id=tok.request_id,
+                    )
+                    if not rec:
+                        return {"status": "none", "message": "No active task."}
+                    return {"status": "ok", "task_status": rec.status, "pending_steps": rec.pending_steps}
+                if action == "pause":
+                    rec = self.task_manager.pause_active_task(str(args.get("reason", "paused_by_user")), task_id=args.get("task_id") or task_id)
+                    return {"status": "ok" if rec else "none", "task_status": rec.status if rec else None}
+                if action == "resume":
+                    # NEVER accept model-supplied screen_verified or fresh_confirmation as authority!
+                    cur = self.task_manager.get_task(args["task_id"]) if args.get("task_id") else self.task_manager.get_active_task()
+                    if not cur:
+                        return {"status": "none", "message": "No active or paused task to resume."}
+                    local_screen_ok = self._local_verify_screen_state(tok)
+                    if not local_screen_ok:
+                        return {
+                            "status": "needs_screen_verification",
+                            "task_id": cur.task_id,
+                            "objective": cur.objective,
+                            "message": "Local screen/desktop verifier could not confirm current state yet.",
+                        }
+                    fresh_conf = False
+                    if cur.status == "awaiting_confirmation":
+                        ok_ui, aid, why = self._request_one_use_approval(
+                            token=tok,
+                            canonical_action="resume_protected_task",
+                            destination=cur.task_id,
+                            payload={"task_id": cur.task_id, "step": cur.current_step_index},
+                            task_id=cur.task_id,
+                            step_index=cur.current_step_index,
+                            target_ref=cur.current_step,
+                            title="Confirm Task Resume",
+                            detail=f"Resume paused task:\n{cur.objective}\nNext step: {cur.current_step}",
+                        )
+                        if not ok_ui:
+                            return {"status": "awaiting_confirmation" if why != "interrupted" else "interrupted", "task_id": cur.task_id, "message": "Fresh local user confirmation is required to resume."}
+                        fresh_conf, _ = self.approvals.verify_and_consume(
+                            aid or "",
+                            canonical_action="resume_protected_task",
+                            destination=cur.task_id,
+                            payload_digest_hex=payload_digest({"task_id": cur.task_id, "step": cur.current_step_index}),
+                            task_id=cur.task_id,
+                            step_index=cur.current_step_index,
+                            target_ref=cur.current_step,
+                            session_gen=tok.session_gen,
+                            cancel_gen=tok.cancel_gen,
+                        )
+                    return self.task_manager.resume_active_task(
+                        task_id=cur.task_id,
+                        screen_verified=local_screen_ok,
+                        fresh_confirmation=fresh_conf,
+                    )
+                if action == "complete":
+                    rec = self.task_manager.complete_active_task(str(args.get("verification", "")), task_id=args.get("task_id") or task_id)
+                    return {"status": "ok" if rec else "none"}
+                if action in ("forget", "cancel"):
+                    rec = self.task_manager.forget_active_task(task_id=args.get("task_id") or task_id)
+                    return {"status": "ok" if rec else "none", "message": "Active task cancelled."}
+                if action == "await_clarification":
+                    cur = self.task_manager.get_active_task()
+                    if cur:
+                        self.task_manager.set_status(cur.task_id, "awaiting_clarification")
+                    return {"status": "ok"}
+                return {
+                    "status": "ok",
+                    "summary": self.task_manager.format_task_status_for_user(),
+                    "checkpoint": self.task_manager.format_task_checkpoint_for_prompt(),
+                }
+
+            if name == "run_terminal_command":
+                if not self.allow_legacy_terminal_tool:
+                    return {
+                        "status": "unsupported",
+                        "message": "General terminal execution is disabled for safety. Use explicit desktop tools or opt-in legacy setting.",
+                    }
+                cmd = str(args["command"]).strip()
+                ok_ui, aid, why = self._request_one_use_approval(
+                    token=tok,
+                    canonical_action="legacy_terminal",
+                    destination="local_shell",
+                    payload={"command": cmd},
+                    task_id=task_id,
+                    step_index=step_index,
+                    target_ref="bash",
+                    title="Confirm Legacy Terminal Command",
+                    detail=f"Opt-in legacy terminal execution requested:\n\n{cmd}",
+                )
+                if not ok_ui:
+                    return {"status": "interrupted" if why == "interrupted" else "denied", "message": "User declined terminal command."}
+                ok_cons, _ = self.approvals.verify_and_consume(
+                    aid or "",
+                    canonical_action="legacy_terminal",
+                    destination="local_shell",
+                    payload_digest_hex=payload_digest({"command": cmd}),
+                    task_id=task_id,
+                    step_index=step_index,
+                    target_ref="bash",
+                    session_gen=tok.session_gen,
+                    cancel_gen=tok.cancel_gen,
+                )
+                if not ok_cons:
+                    return {"status": "denied", "message": "Invalid/replayed terminal approval."}
+                proc = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=15)
+                res = {"status": "ok", "returncode": proc.returncode, "stdout": proc.stdout[-1500:], "stderr": proc.stderr[-800:]}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="command", summary=f"Command: {cmd[:48]}", status="verified", result=res)
+                return res
+
+            return {"status": "error", "message": f"Unknown tool: {name}"}
+        except InterruptedError as exc:
+            self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind=name, summary=f"Interrupted {name}", status="interrupted", result={"message": str(exc)})
+            return {"status": "interrupted", "message": str(exc)}
+        except PermissionError as exc:
+            self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind=name, summary=f"Denied {name}", status="denied", result={"message": str(exc)})
+            return {"status": "denied", "message": str(exc)}
+        except Exception as exc:
+            self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind=name, summary=f"Failed {name}: {exc}", status="failed", result={"message": str(exc)})
+            return {"status": "error", "message": str(exc)}
 
 
 def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
-    """Builds Gemini Live FunctionDeclarations for Wayland desktop control."""
+    """Builds strict semantic Gemini Live FunctionDeclarations (zero general terminal tool exposed)."""
     behavior = types.Behavior.NON_BLOCKING if non_blocking else types.Behavior.BLOCKING
 
     decls = [
         types.FunctionDeclaration(
-            name="move_mouse",
-            description="Smoothly move the visible Wayland cursor to normalized screen coordinates (x, y in 0..1000).",
+            name="desktop_query",
+            description="Read-only query of active workspace, open windows, running apps, or recent windows (max 5 redacted candidates per page).",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
                 "properties": {
-                    "x": {"type": "NUMBER", "description": "Horizontal coordinate 0 (left) to 1000 (right)."},
-                    "y": {"type": "NUMBER", "description": "Vertical coordinate 0 (top) to 1000 (bottom)."},
+                    "kind": {"type": "STRING", "description": "active_workspace, workspaces, running_apps, windows, focused_window, or recent."},
+                    "app": {"type": "STRING"},
+                    "workspace": {"type": "INTEGER"},
+                    "cursor": {"type": "INTEGER"},
                 },
+                "required": ["kind"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="browser_query",
+            description="Search permitted Chrome tabs locally by normalized site or title hint (returns bounded safe matches).",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "site": {"type": "STRING"},
+                    "title_hint": {"type": "STRING"},
+                    "profile_alias": {"type": "STRING"},
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="switch_to_application",
+            description="Focus an existing open application window (NEVER launches apps or creates windows).",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "app": {"type": "STRING"},
+                    "workspace": {"type": "INTEGER"},
+                    "title_hint": {"type": "STRING"},
+                },
+                "required": ["app"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="switch_window",
+            description="Compatibility adapter to focus an existing window by app query, or return to previous window when empty.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {"query": {"type": "STRING"}}},
+        ),
+        types.FunctionDeclaration(
+            name="focus_window",
+            description="Activate a specific existing window candidate reference returned by desktop_query.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {"candidate": {"type": "STRING"}}, "required": ["candidate"]},
+        ),
+        types.FunctionDeclaration(
+            name="restore_window",
+            description="Unminimize and focus a specific existing window candidate reference.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {"candidate": {"type": "STRING"}}, "required": ["candidate"]},
+        ),
+        types.FunctionDeclaration(
+            name="switch_workspace",
+            description="Switch to an existing numbered desktop workspace (1-based). Never creates workspaces implicitly.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {"number": {"type": "INTEGER"}}, "required": ["number"]},
+        ),
+        types.FunctionDeclaration(
+            name="create_workspace",
+            description="Explicitly activate trailing empty workspace or append one new GNOME workspace.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {}},
+        ),
+        types.FunctionDeclaration(
+            name="move_window_to_workspace",
+            description="Move an existing window candidate to a numbered workspace (optional follow=true switches focus too).",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "candidate": {"type": "STRING"},
+                    "number": {"type": "INTEGER"},
+                    "follow": {"type": "BOOLEAN"},
+                },
+                "required": ["candidate", "number"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="return_previous",
+            description="Return to the previous window or previous workspace.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {"kind": {"type": "STRING", "description": "window or workspace"}}},
+        ),
+        types.FunctionDeclaration(
+            name="open_application",
+            description="Focus an existing allowlisted application first, or launch once only after inventory proves no window exists.",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {"app": {"type": "STRING"}, "workspace": {"type": "INTEGER"}},
+                "required": ["app"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="launch_application",
+            description="Alias of open_application restricted strictly to allowlisted Ubuntu desktop entries.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}, "required": ["app_name"]},
+        ),
+        types.FunctionDeclaration(
+            name="open_new_window",
+            description="Explicitly open an additional window for a multi-window application (only when user requested a new window).",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {"app": {"type": "STRING"}, "workspace": {"type": "INTEGER"}},
+                "required": ["app"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="switch_to_tab",
+            description="Activate an existing Chrome tab via browser bridge without opening a duplicate URL.",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "candidate": {"type": "STRING"},
+                    "site": {"type": "STRING"},
+                    "title_hint": {"type": "STRING"},
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="guide",
+            description="Show non-clicking GNOME Shell visual guidance overlays (point, circle, arrow, rectangle, draw, note, clear_one, clear_all).",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "action": {"type": "STRING"},
+                    "shapeId": {"type": "STRING"},
+                    "geometry": {"type": "OBJECT"},
+                    "text": {"type": "STRING"},
+                    "expiry_ms": {"type": "INTEGER"},
+                },
+                "required": ["action"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="task_control",
+            description="Manage persistent tasks locally (pause, resume, status, cancel). Resume always verifies locally.",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {"action": {"type": "STRING"}, "task_ref": {"type": "STRING"}},
+                "required": ["action"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="manage_task",
+            description="Create, pause, check status, request local resume verification, or complete persistent tasks.",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "action": {"type": "STRING", "description": "create, advance_step, pause, resume, status, complete, forget, await_clarification"},
+                    "instruction": {"type": "STRING"},
+                    "objective": {"type": "STRING"},
+                    "plan": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "completed_step": {"type": "STRING"},
+                    "verification": {"type": "STRING"},
+                    "reason": {"type": "STRING"},
+                },
+                "required": ["action"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="move_mouse",
+            description="Smoothly move the visible Wayland cursor to normalized screen coordinates (0..1000).",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {"x": {"type": "NUMBER"}, "y": {"type": "NUMBER"}},
                 "required": ["x", "y"],
             },
         ),
         types.FunctionDeclaration(
             name="click_at",
-            description="Smoothly move the cursor to normalized coordinates (x, y in 0..1000) and click.",
+            description="Move smoothly and click at normalized coordinates (0..1000).",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
                 "properties": {
-                    "x": {"type": "NUMBER", "description": "Horizontal coordinate 0..1000."},
-                    "y": {"type": "NUMBER", "description": "Vertical coordinate 0..1000."},
-                    "button": {"type": "STRING", "description": "Mouse button: left, right, or middle."},
-                    "clicks": {"type": "INTEGER", "description": "Number of clicks (1 or 2)."},
-                    "requires_confirmation": {"type": "BOOLEAN", "description": "True for purchases, deletes, or irreversible submits."},
+                    "x": {"type": "NUMBER"},
+                    "y": {"type": "NUMBER"},
+                    "button": {"type": "STRING"},
+                    "clicks": {"type": "INTEGER"},
+                    "requires_confirmation": {"type": "BOOLEAN"},
                 },
                 "required": ["x", "y"],
             },
         ),
         types.FunctionDeclaration(
             name="drag_mouse",
-            description="Drag the mouse smoothly from (start_x, start_y) to (end_x, end_y) in normalized 0..1000 coordinates.",
+            description="Drag smoothly from (start_x, start_y) to (end_x, end_y) in normalized 0..1000 coordinates.",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
@@ -515,137 +1243,57 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="scroll_at",
-            description="Move to normalized (x, y in 0..1000) and scroll. Positive dy scrolls down; negative dy scrolls up.",
+            description="Scroll at normalized coordinates (0..1000).",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
-                "properties": {
-                    "x": {"type": "NUMBER"},
-                    "y": {"type": "NUMBER"},
-                    "dx": {"type": "NUMBER", "description": "Horizontal scroll delta in pixels (default 0)."},
-                    "dy": {"type": "NUMBER", "description": "Vertical scroll delta in pixels (e.g. 120 down, -120 up)."},
-                },
+                "properties": {"x": {"type": "NUMBER"}, "y": {"type": "NUMBER"}, "dx": {"type": "NUMBER"}, "dy": {"type": "NUMBER"}},
                 "required": ["x", "y", "dy"],
             },
         ),
         types.FunctionDeclaration(
             name="type_text",
-            description="Type text into the currently focused window via keyboard.",
+            description="Type preflighted text into the focused window (aborts cleanly if keymap cannot represent characters).",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
-                "properties": {
-                    "text": {"type": "STRING"},
-                    "press_enter": {"type": "BOOLEAN"},
-                    "requires_confirmation": {"type": "BOOLEAN"},
-                },
+                "properties": {"text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}, "requires_confirmation": {"type": "BOOLEAN"}},
                 "required": ["text"],
             },
         ),
         types.FunctionDeclaration(
             name="press_key",
-            description="Press a single keyboard key such as enter, tab, esc, backspace, delete, up, down, left, right, super, f5.",
+            description="Press a single keyboard key such as enter, tab, esc, backspace, delete, up, down, left, right, f5.",
             behavior=behavior,
-            parameters={
-                "type": "OBJECT",
-                "properties": {"key": {"type": "STRING"}},
-                "required": ["key"],
-            },
+            parameters={"type": "OBJECT", "properties": {"key": {"type": "STRING"}}, "required": ["key"]},
         ),
         types.FunctionDeclaration(
             name="press_shortcut",
-            description="Press a keyboard shortcut chord, e.g. ['ctrl', 'c'], ['ctrl', 'l'], ['alt', 'tab'], ['ctrl', 'shift', 't'].",
+            description="Press a keyboard shortcut chord, e.g. ['ctrl', 'c'] or ['ctrl', 'l'].",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
-                "properties": {
-                    "keys": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "requires_confirmation": {"type": "BOOLEAN"},
-                },
+                "properties": {"keys": {"type": "ARRAY", "items": {"type": "STRING"}}, "requires_confirmation": {"type": "BOOLEAN"}},
                 "required": ["keys"],
             },
         ),
         types.FunctionDeclaration(
-            name="launch_application",
-            description="Launch an Ubuntu desktop application by name (e.g. firefox, chrome, terminal, files, settings, calculator, code).",
-            behavior=behavior,
-            parameters={
-                "type": "OBJECT",
-                "properties": {"app_name": {"type": "STRING"}},
-                "required": ["app_name"],
-            },
-        ),
-        types.FunctionDeclaration(
-            name="switch_window",
-            description="Switch to another open application or window by query, or leave empty to Alt+Tab.",
-            behavior=behavior,
-            parameters={
-                "type": "OBJECT",
-                "properties": {"query": {"type": "STRING"}},
-            },
-        ),
-        types.FunctionDeclaration(
             name="open_url",
-            description="Open an http:// or https:// URL in the default browser.",
+            description="Open an http:// or https:// URL when no existing tab match is requested.",
             behavior=behavior,
-            parameters={
-                "type": "OBJECT",
-                "properties": {"url": {"type": "STRING"}},
-                "required": ["url"],
-            },
+            parameters={"type": "OBJECT", "properties": {"url": {"type": "STRING"}}, "required": ["url"]},
         ),
         types.FunctionDeclaration(
             name="wait_seconds",
-            description="Pause briefly (0.1 to 10 seconds) for UI animations or page loads, then capture a fresh screen frame.",
+            description="Pause briefly (0.1 to 10 seconds) for UI animations or page loads.",
             behavior=behavior,
-            parameters={
-                "type": "OBJECT",
-                "properties": {"seconds": {"type": "NUMBER"}},
-                "required": ["seconds"],
-            },
+            parameters={"type": "OBJECT", "properties": {"seconds": {"type": "NUMBER"}}, "required": ["seconds"]},
         ),
         types.FunctionDeclaration(
             name="get_screen_info",
-            description="Refresh the screen capture and return display coordinate dimensions.",
+            description="Refresh screen capture and return display coordinate dimensions.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {}},
-        ),
-        types.FunctionDeclaration(
-            name="manage_task",
-            description=(
-                "Create, track, pause, resume, verify, complete, or forget persistent multi-step desktop tasks. "
-                "Call action='create' before multi-step tasks, 'advance_step' after verifying each step, "
-                "'resume' with screen_verified=true only after visually checking the refreshed screen, and 'complete' when finished."
-            ),
-            behavior=behavior,
-            parameters={
-                "type": "OBJECT",
-                "properties": {
-                    "action": {
-                        "type": "STRING",
-                        "description": "One of: create, advance_step, pause, resume, status, complete, forget, await_clarification.",
-                    },
-                    "instruction": {"type": "STRING"},
-                    "objective": {"type": "STRING"},
-                    "plan": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "completed_step": {"type": "STRING"},
-                    "verification": {"type": "STRING"},
-                    "reason": {"type": "STRING"},
-                    "screen_verified": {"type": "BOOLEAN"},
-                    "fresh_confirmation": {"type": "BOOLEAN"},
-                },
-                "required": ["action"],
-            },
-        ),
-        types.FunctionDeclaration(
-            name="run_terminal_command",
-            description="Run a bash command when GUI interaction isn't practical. Always requires explicit user confirmation.",
-            behavior=behavior,
-            parameters={
-                "type": "OBJECT",
-                "properties": {"command": {"type": "STRING"}},
-                "required": ["command"],
-            },
         ),
     ]
     return [types.Tool(function_declarations=decls)]

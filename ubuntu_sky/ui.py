@@ -19,6 +19,7 @@ from ubuntu_sky.wake_word import (
     download_vosk_model,
     is_vosk_model_installed,
     register_gnome_shortcut,
+    register_gnome_stop_shortcut,
 )
 
 
@@ -305,10 +306,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.thinking_combo.setCurrentText(self.cfg.thinking_level)
         form.addRow("Reasoning Level:", self.thinking_combo)
 
+        self.chk_local_only = QtWidgets.QCheckBox("Local-only mode (disable all cloud Gemini calls, discovery & downloads)")
+        self.chk_local_only.setChecked(self.cfg.local_only_mode)
+        form.addRow("", self.chk_local_only)
+
         self.fps_spin = QtWidgets.QDoubleSpinBox()
-        self.fps_spin.setRange(0.25, 3.0)
+        self.fps_spin.setRange(0.25, 1.0)
         self.fps_spin.setSingleStep(0.25)
-        self.fps_spin.setValue(float(self.cfg.screen_fps))
+        self.fps_spin.setValue(min(1.0, float(self.cfg.screen_fps)))
         form.addRow("Screen Stream FPS:", self.fps_spin)
 
         self.chk_adaptive_fps = QtWidgets.QCheckBox("Adaptive screen rate (skip unchanged frames to save quota)")
@@ -319,12 +324,19 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_proactive.setChecked(self.cfg.proactive_video)
         form.addRow("", self.chk_proactive)
 
+        self.budget_spin = QtWidgets.QDoubleSpinBox()
+        self.budget_spin.setRange(0.0, 240.0)
+        self.budget_spin.setSingleStep(5.0)
+        self.budget_spin.setSuffix(" min (0 = off)")
+        self.budget_spin.setValue(float(self.cfg.daily_quota_minutes))
+        form.addRow("Session Budget Alert:", self.budget_spin)
+
         self.intel_status_lbl = QtWidgets.QLabel(
-            "Free-tier priority: gemini-4-live · 128K input / 64K output · Session compression active"
+            "Online Gemini Live sends selected screen frames, mic audio, and supplied context to Google servers (free-tier terms apply)."
         )
         self.intel_status_lbl.setWordWrap(True)
         self.intel_status_lbl.setObjectName("MutedLabel")
-        form.addRow("Quota & Status:", self.intel_status_lbl)
+        form.addRow("Quota & Privacy:", self.intel_status_lbl)
 
         self.tabs.addTab(w, "Intelligence")
 
@@ -412,6 +424,8 @@ class SettingsDialog(QtWidgets.QDialog):
         layout.addWidget(self.facts_list, stretch=1)
 
         btn_row = QtWidgets.QHBoxLayout()
+        self.edit_fact_btn = QtWidgets.QPushButton("Edit Fact")
+        self.edit_fact_btn.clicked.connect(self._on_edit_fact)
         self.del_fact_btn = QtWidgets.QPushButton("Delete Fact")
         self.del_fact_btn.clicked.connect(self._on_delete_fact)
         self.cleanup_now_btn = QtWidgets.QPushButton("Run Cleanup Now")
@@ -420,6 +434,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.export_btn.clicked.connect(self._on_export_memory)
         self.clear_mem_btn = QtWidgets.QPushButton("Clear History")
         self.clear_mem_btn.clicked.connect(self._on_clear_memory)
+        btn_row.addWidget(self.edit_fact_btn)
         btn_row.addWidget(self.del_fact_btn)
         btn_row.addWidget(self.cleanup_now_btn)
         btn_row.addWidget(self.export_btn)
@@ -434,23 +449,43 @@ class SettingsDialog(QtWidgets.QDialog):
         w = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(w)
 
-        self.chk_screen_start = QtWidgets.QCheckBox("Start PipeWire screen sharing when waking/connecting")
+        self.chk_screen_start = QtWidgets.QCheckBox("Start PipeWire screen sharing when waking/connecting (off by default)")
         self.chk_screen_start.setChecked(self.cfg.screen_stream_on_start)
         form.addRow("", self.chk_screen_start)
 
-        self.chk_control = QtWidgets.QCheckBox("Allow autonomous mouse & keyboard control (libei)")
+        self.chk_control = QtWidgets.QCheckBox("Allow desktop, workspace, tab, and libei control")
         self.chk_control.setChecked(self.cfg.allow_desktop_control)
         form.addRow("", self.chk_control)
 
-        self.chk_confirm = QtWidgets.QCheckBox("Require confirmation before consequential actions")
+        self.chk_browser_bridge = QtWidgets.QCheckBox("Allow optional Chrome MV3 Native Messaging tab bridge")
+        self.chk_browser_bridge.setChecked(self.cfg.allow_browser_bridge)
+        form.addRow("", self.chk_browser_bridge)
+
+        self.chk_confirm = QtWidgets.QCheckBox("Require fresh confirmation before consequential actions")
         self.chk_confirm.setChecked(self.cfg.require_confirm_consequential)
         form.addRow("", self.chk_confirm)
+
+        self.speed_combo = QtWidgets.QComboBox()
+        self.speed_combo.addItems(["deliberate", "balanced", "fast"])
+        self.speed_combo.setCurrentText(self.cfg.action_speed if self.cfg.action_speed in ("deliberate", "balanced", "fast") else "balanced")
+        form.addRow("Action Execution Speed:", self.speed_combo)
+
+        stop_row = QtWidgets.QHBoxLayout()
+        self.stop_shortcut_edit = QtWidgets.QLineEdit(self.cfg.emergency_stop_shortcut or "<Control><Alt>x")
+        self.reg_stop_btn = QtWidgets.QPushButton("Register Global Stop")
+        self.reg_stop_btn.clicked.connect(self._on_register_stop_shortcut)
+        stop_row.addWidget(self.stop_shortcut_edit, stretch=1)
+        stop_row.addWidget(self.reg_stop_btn)
+        form.addRow("Global Stop Shortcut:", stop_row)
 
         self.reset_token_btn = QtWidgets.QPushButton("Clear Saved Portal Consent Token")
         self.reset_token_btn.clicked.connect(self._clear_restore_token)
         form.addRow("Wayland Portal:", self.reset_token_btn)
 
-        stop_lbl = QtWidgets.QLabel("Emergency Stop: Crimson STOP button or Escape key (immediate, bypasses VAD)")
+        stop_lbl = QtWidgets.QLabel(
+            "Emergency Stop: Crimson STOP button, focused Escape, panel menu, `spidey stop`, or registered GNOME accelerator "
+            "(GNOME Wayland reserves bare global Esc/double-Esc for apps unless assigned cleanly)."
+        )
         stop_lbl.setWordWrap(True)
         stop_lbl.setObjectName("MutedLabel")
         form.addRow("Safety:", stop_lbl)
@@ -523,6 +558,22 @@ class SettingsDialog(QtWidgets.QDialog):
         self._reload_facts()
         self.bridge.history_dirty.emit()
 
+    def _on_edit_fact(self) -> None:
+        if self.memory is None:
+            return
+        item = self.facts_list.currentItem()
+        if not item:
+            return
+        fid = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if fid is None:
+            return
+        cur_txt = item.text().split("] ", 1)[-1]
+        new_txt, ok = QtWidgets.QInputDialog.getText(self, "Edit Remembered Preference", "Fact / preference:", text=cur_txt)
+        if ok and new_txt.strip():
+            self.memory.update_fact(int(fid), new_txt.strip())
+            self._reload_facts()
+            self.bridge.history_dirty.emit()
+
     def _on_delete_fact(self) -> None:
         if self.memory is None:
             return
@@ -577,26 +628,33 @@ class SettingsDialog(QtWidgets.QDialog):
             model=self.model_combo.currentText().strip(),
             voice_name=vname,
             speaker_device=str(self.spk_combo.currentData() or ""),
+            local_only=self.chk_local_only.isChecked(),
             on_done=_done,
         )
 
     def _on_discover_models(self) -> None:
         key = self.api_key_edit.text().strip() or self.cfg.resolved_api_key()
-        models, voices = discover_live_models_and_voices(key)
+        models, voices = discover_live_models_and_voices(key, local_only=self.chk_local_only.isChecked())
         cur_m = self.model_combo.currentText()
         self.model_combo.clear()
         for m in models:
             self.model_combo.addItem(m)
         self.model_combo.setCurrentText(cur_m)
-        self.intel_status_lbl.setText(f"Discovered {len(models)} Live model(s) & {len(voices)} voice(s).")
+        if self.chk_local_only.isChecked():
+            self.intel_status_lbl.setText("Local-only mode active: using offline catalog without cloud calls.")
+        else:
+            self.intel_status_lbl.setText(f"Discovered {len(models)} Live model(s) & {len(voices)} voice(s).")
 
     def _on_download_vosk(self) -> None:
+        if self.chk_local_only.isChecked():
+            QtWidgets.QMessageBox.information(self, "Local-Only Mode", "Downloads are blocked while Local-only mode is active.")
+            return
         self.vosk_dl_btn.setEnabled(False)
         self.vosk_status_lbl.setText("Downloading...")
 
         def _dl() -> None:
             try:
-                download_vosk_model()
+                download_vosk_model(local_only=self.chk_local_only.isChecked())
                 QtCore.QTimer.singleShot(0, lambda: self.vosk_status_lbl.setText("Installed (ready offline)"))
             except Exception as exc:
                 QtCore.QTimer.singleShot(
@@ -615,6 +673,15 @@ class SettingsDialog(QtWidgets.QDialog):
         self.shortcut_note_lbl.setText(msg)
         if not ok:
             QtWidgets.QMessageBox.warning(self, "Global Shortcut", msg)
+
+    def _on_register_stop_shortcut(self) -> None:
+        accel = self.stop_shortcut_edit.text().strip()
+        stop_cmd = self.run_cmd.replace("--activate", "--stop").replace("--toggle", "--stop")
+        ok, msg = register_gnome_stop_shortcut(accel, stop_cmd)
+        if not ok:
+            QtWidgets.QMessageBox.warning(self, "Global Stop Shortcut", msg)
+        else:
+            QtWidgets.QMessageBox.information(self, "Global Stop Shortcut", msg)
 
     def _clear_restore_token(self) -> None:
         self.cfg.portal_restore_token = ""
@@ -652,11 +719,13 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cfg.sfx_volume = self.sfx_vol_slider.value() / 100.0
 
         self.cfg.gemini_api_key = self.api_key_edit.text().strip()
+        self.cfg.local_only_mode = self.chk_local_only.isChecked()
         self.cfg.model = self.model_combo.currentText().strip() or SUPPORTED_LIVE_MODELS[0]
         self.cfg.thinking_level = self.thinking_combo.currentText()
-        self.cfg.screen_fps = float(self.fps_spin.value())
+        self.cfg.screen_fps = min(1.0, float(self.fps_spin.value()))
         self.cfg.adaptive_screen_fps = self.chk_adaptive_fps.isChecked()
         self.cfg.proactive_video = self.chk_proactive.isChecked()
+        self.cfg.daily_quota_minutes = float(self.budget_spin.value())
 
         self.cfg.wake_word_enabled = self.chk_wake.isChecked()
         self.cfg.wake_word_sensitivity = self.wake_sens_slider.value() / 100.0
@@ -668,9 +737,18 @@ class SettingsDialog(QtWidgets.QDialog):
 
         self.cfg.screen_stream_on_start = self.chk_screen_start.isChecked()
         self.cfg.allow_desktop_control = self.chk_control.isChecked()
+        self.cfg.allow_browser_bridge = self.chk_browser_bridge.isChecked()
         self.cfg.require_confirm_consequential = self.chk_confirm.isChecked()
+        self.cfg.action_speed = self.speed_combo.currentText()
+        self.cfg.emergency_stop_shortcut = self.stop_shortcut_edit.text().strip() or "Escape"
 
-        self.cfg.save()
+        keyring_ok = self.cfg.save()
+        if self.cfg.gemini_api_key and not keyring_ok:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Keyring Unavailable",
+                "GNOME Keyring failed to store your API key. It will remain in memory for this session only and was NOT written to disk.",
+            )
         self.accept()
 
 
@@ -1100,6 +1178,9 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         self.mic_toggled.emit(checked)
 
     def _on_screen_toggled(self, checked: bool) -> None:
+        if not checked:
+            self.preview_lbl.clear()
+            self.preview_lbl.setText("Screen Preview\n(Off)")
         self._update_compact_indicators()
         self.screen_toggled.emit(checked)
 
@@ -1233,10 +1314,18 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         box.setText(detail)
         box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         allow_btn = box.addButton("Allow Action", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Deny", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        deny_btn = box.addButton("Deny", QtWidgets.QMessageBox.ButtonRole.RejectRole)
         box.setWindowFlags(box.windowFlags() | QtCore.Qt.WindowType.WindowStaysOnTopHint)
+
+        # Wake blocked confirmation dialog immediately on Emergency STOP
+        wake_timer = QtCore.QTimer(box)
+        wake_timer.setInterval(40)
+        wake_timer.timeout.connect(lambda: box.reject() if done_event.is_set() else None)
+        wake_timer.start()
+
         box.exec()
-        result_box["approved"] = box.clickedButton() == allow_btn
+        wake_timer.stop()
+        result_box["approved"] = (not done_event.is_set()) and (box.clickedButton() == allow_btn)
         done_event.set()
 
     def append_feed(self, role: str, text: str) -> None:

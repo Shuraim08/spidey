@@ -35,6 +35,20 @@ def test_tool_declarations_non_blocking_valid():
     assert len(tools) == 1
     names = {d.name for d in tools[0].function_declarations}
     expected = {
+        "desktop_query",
+        "browser_query",
+        "switch_to_application",
+        "focus_window",
+        "restore_window",
+        "switch_workspace",
+        "create_workspace",
+        "move_window_to_workspace",
+        "return_previous",
+        "open_application",
+        "open_new_window",
+        "switch_to_tab",
+        "guide",
+        "task_control",
         "move_mouse",
         "click_at",
         "drag_mouse",
@@ -47,9 +61,10 @@ def test_tool_declarations_non_blocking_valid():
         "open_url",
         "wait_seconds",
         "get_screen_info",
-        "run_terminal_command",
     }
     assert expected.issubset(names)
+    # Phase 3 strict policy: general terminal tool is removed from default model declarations
+    assert "run_terminal_command" not in names
     for d in tools[0].function_declarations:
         assert str(d.behavior).endswith("NON_BLOCKING")
 
@@ -92,6 +107,10 @@ def test_consequential_confirmation_gate_blocks_when_denied():
         confirm_callback=deny,
     )
 
+    # Disabled by default; even opt-in legacy mode denies when user declines confirmation
+    res_disabled = ex.execute("run_terminal_command", {"command": "echo hello"})
+    assert res_disabled["status"] == "unsupported"
+    ex.allow_legacy_terminal_tool = True
     res_cmd = ex.execute("run_terminal_command", {"command": "echo hello"})
     assert res_cmd["status"] == "denied"
     assert len(confirm_calls) == 1

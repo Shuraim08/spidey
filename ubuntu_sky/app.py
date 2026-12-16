@@ -1,4 +1,4 @@
-"""SPIDEY application controller: single-instance IPC, state broadcaster, wake-word, PipeWire AEC, Gemini Live, memory, and tray."""
+"""SPIDEY application controller: authenticated local bridges, local-first intent router, portals, AEC, memory, and UI."""
 
 from __future__ import annotations
 
@@ -8,11 +8,13 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
@@ -22,23 +24,38 @@ from ubuntu_sky.audio_io import (
     MicrophoneCapture,
     PipeWireEchoCanceller,
 )
-from ubuntu_sky.config import APP_DIR, LOG_PATH, SkyConfig
+from ubuntu_sky.config import APP_DIR, SkyConfig, get_log_path
 from ubuntu_sky.context_manager import ContextManager
 from ubuntu_sky.conversation_manager import ConversationTurnManager
+from ubuntu_sky.desktop_bridge import DesktopBridgeServer
+from ubuntu_sky.desktop_state import DesktopSnapshot, DesktopStateCache
 from ubuntu_sky.desktop_tools import DesktopActionExecutor
 from ubuntu_sky.gemini_live import GeminiLiveSessionManager
 from ubuntu_sky.input_ei import WaylandInputController
+from ubuntu_sky.intent_router import IntentRouter, derive_action_scope
 from ubuntu_sky.memory_db import MemoryStore
-from ubuntu_sky.portal import DesktopPortalSession, PortalError
+from ubuntu_sky.portal import DesktopPortalSession, PortalError, PortalGrants, PortalStream
 from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
+from ubuntu_sky.security import (
+    ActionScopeKind,
+    ApprovalStore,
+    GenerationCoordinator,
+    MutationQueue,
+    ensure_private_runtime_dir,
+    verify_peer_credentials,
+)
 from ubuntu_sky.sound_fx import SoundEffectsPlayer
 from ubuntu_sky.task_manager import PersistentTaskManager
 from ubuntu_sky.theme import GnomeThemeWatcher, resolve_palette
 from ubuntu_sky.ui import ConsentDialog, FloatingSkyWindow, SettingsDialog, SkyUiBridge
 from ubuntu_sky.wake_word import LocalWakeWordDetector
 
-IPC_SOCKET_NAME = "spidey-ubuntu-assistant-ipc"
+LEGACY_IPC_SOCKET_NAME = "spidey-ubuntu-assistant-ipc"
 EXTENSION_UUID = "spidey@local"
+
+
+def get_control_socket_path() -> Path:
+    return ensure_private_runtime_dir("spidey") / "control.sock"
 
 
 def get_state_file_path() -> Path:
@@ -81,18 +98,61 @@ def is_gnome_extension_enabled(uuid: str = EXTENSION_UUID) -> bool:
 
 
 def _setup_logging() -> logging.Logger:
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    log_path = get_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("spidey")
     if not logger.handlers:
         logger.setLevel(logging.INFO)
-        handler = RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
         handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         logger.addHandler(handler)
     return logger
 
 
+def _bind_stream_to_region(
+    grants: PortalGrants,
+    input_ctrl: Optional[WaylandInputController],
+) -> Tuple[Optional[PortalStream], Optional[Callable[[float, float], Tuple[float, float]]]]:
+    """Selects portal stream and builds a validated normalized->logical mapper bound to matching EIS region."""
+    if not grants.streams:
+        return None, None
+
+    stream = grants.streams[0]
+    if input_ctrl is None or not input_ctrl.regions:
+        return stream, None
+
+    region = None
+    if stream.mapping_id:
+        for r in input_ctrl.regions:
+            if r.mapping_id == stream.mapping_id:
+                region = r
+                break
+    if region is None:
+        sx, sy = stream.position
+        for r in input_ctrl.regions:
+            if r.x <= sx < r.x + r.width and r.y <= sy < r.y + r.height:
+                region = r
+                break
+    if region is None:
+        if len(input_ctrl.regions) == 1:
+            region = input_ctrl.regions[0]
+        else:
+            raise PortalError("Cannot map selected ScreenCast stream uniquely to an EIS display region.")
+
+    rx, ry, rw, rh = region.x, region.y, region.width, region.height
+
+    def _map_norm(nx: float, ny: float) -> Tuple[float, float]:
+        cx = max(0.0, min(1000.0, float(nx)))
+        cy = max(0.0, min(1000.0, float(ny)))
+        px = min(float(rx + max(0, rw - 1)), max(float(rx), rx + (cx / 1000.0) * rw))
+        py = min(float(ry + max(0, rh - 1)), max(float(ry), ry + (cy / 1000.0) * rh))
+        return (px, py)
+
+    return stream, _map_norm
+
+
 class SpideyApp(QtCore.QObject):
-    """Coordinates dormant wake-word, Wayland portals, AEC audio, memory, Gemini Live, and UI modes."""
+    """Coordinates local desktop/browser bridges, dormant wake-word, portals, AEC audio, memory, Gemini Live, and UI."""
 
     def __init__(self, qt_app: QtWidgets.QApplication) -> None:
         super().__init__()
@@ -107,6 +167,28 @@ class SpideyApp(QtCore.QObject):
             adaptive_eot=self.cfg.adaptive_eot_enabled,
         )
 
+        # Shared Phase 3 security, execution generation, approval, and desktop/browser bridge primitives
+        self.coordinator = GenerationCoordinator()
+        self.approvals = ApprovalStore()
+        self.mutation_queue = MutationQueue(self.coordinator, maxsize=16)
+        self.desktop_state = DesktopStateCache()
+        self.desktop_bridge = DesktopBridgeServer(
+            state_cache=self.desktop_state,
+            on_snapshot=self._on_desktop_snapshot,
+        )
+        try:
+            self.desktop_bridge.start()
+        except Exception as exc:
+            self.log.warning("Desktop bridge startup error: %s", exc)
+
+        self.router = IntentRouter(
+            self.desktop_bridge,
+            self.coordinator,
+            task_manager=self.task_manager,
+            allow_desktop_control=self.cfg.allow_desktop_control,
+            allow_browser_bridge=self.cfg.allow_browser_bridge,
+        )
+
         # Startup 15-day rolling retention cleanup & unfinished task checkpoint recovery
         cleanup_res = self.memory.run_retention_cleanup(retention_days=self.cfg.retention_days, vacuum=True)
         self.cfg.last_cleanup_ts = time.time()
@@ -118,8 +200,10 @@ class SpideyApp(QtCore.QObject):
         self.current_session_id: Optional[int] = (
             None if self.cfg.temporary_mode else self.memory.create_session("New Conversation")
         )
-        self._current_state = "dormant"
+        self._current_state = "local_only" if self.cfg.local_only_mode else "dormant"
         self._state_file = get_state_file_path()
+        self._last_locked = False
+        self._pending_first_texts: list[str] = []
 
         self.bridge = SkyUiBridge()
         run_cmd = f'"{APP_DIR / "run.sh"}" --activate'
@@ -141,6 +225,9 @@ class SpideyApp(QtCore.QObject):
         )
         self.wake_detector.load()
 
+        # Always keep a local executor available for typed navigation/guidance/STOP without Live
+        self.executor: Optional[DesktopActionExecutor] = self._make_executor(input_ctrl=None, screen_cap=None)
+
         self.portal: Optional[DesktopPortalSession] = None
         self.screen_cap: Optional[PipeWireScreenCapture] = None
         self.input_ctrl: Optional[WaylandInputController] = None
@@ -151,7 +238,6 @@ class SpideyApp(QtCore.QObject):
             enabled=self.cfg.sfx_enabled,
             volume=self.cfg.sfx_volume,
         )
-        self.executor: Optional[DesktopActionExecutor] = None
         self.live: Optional[GeminiLiveSessionManager] = None
 
         self._preview_timer = QtCore.QTimer(self)
@@ -162,7 +248,7 @@ class SpideyApp(QtCore.QObject):
         self._inactivity_timer.timeout.connect(self._check_inactivity)
 
         self._retention_timer = QtCore.QTimer(self)
-        self._retention_timer.setInterval(6 * 3600 * 1000)  # Periodic 6h retention & WAL checkpoint
+        self._retention_timer.setInterval(6 * 3600 * 1000)
         self._retention_timer.timeout.connect(self._run_periodic_retention)
         self._retention_timer.start()
 
@@ -198,6 +284,43 @@ class SpideyApp(QtCore.QObject):
 
         self._write_state_file(running=True)
 
+    def _make_executor(
+        self,
+        *,
+        input_ctrl: Optional[WaylandInputController],
+        screen_cap: Optional[PipeWireScreenCapture],
+        stream_to_logical: Optional[Callable[[float, float], Tuple[float, float]]] = None,
+    ) -> DesktopActionExecutor:
+        return DesktopActionExecutor(
+            input_ctrl,
+            screen_cap,
+            task_manager=self.task_manager,
+            bridge=self.desktop_bridge,
+            router=self.router,
+            coordinator=self.coordinator,
+            approvals=self.approvals,
+            mutation_queue=self.mutation_queue,
+            allow_desktop_control=self.cfg.allow_desktop_control,
+            allow_browser_bridge=self.cfg.allow_browser_bridge,
+            allow_legacy_terminal_tool=self.cfg.allow_legacy_terminal_tool,
+            require_confirm_consequential=self.cfg.require_confirm_consequential,
+            action_speed=self.cfg.action_speed,
+            stream_to_logical=stream_to_logical,
+            confirm_callback=self._confirm_from_worker,
+            on_action=self._on_tool_action,
+        )
+
+    def _on_desktop_snapshot(self, snap: DesktopSnapshot) -> None:
+        if snap.locked and not self._last_locked:
+            self._last_locked = True
+            self.coordinator.trigger_stop("screen_locked")
+            self.mutation_queue.cancel_and_drain("screen_locked")
+            if self.executor:
+                self.executor.interrupt("screen_locked")
+            self.approvals.revoke_all()
+        elif not snap.locked and self._last_locked:
+            self._last_locked = False
+
     def _write_state_file(self, running: bool = True) -> None:
         payload = {
             "running": running,
@@ -206,12 +329,14 @@ class SpideyApp(QtCore.QObject):
             "mic_muted": not self.window.mic_btn.isChecked() if running else False,
             "mode": self.window._mode if running else "pill",
             "model": self.cfg.model,
+            "local_only": self.cfg.local_only_mode,
             "ts": time.time(),
         }
         tmp = self._state_file.with_suffix(".tmp")
         try:
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.chmod(tmp, 0o600)
             os.replace(tmp, self._state_file)
         except Exception:
             pass
@@ -222,8 +347,28 @@ class SpideyApp(QtCore.QObject):
         self._write_state_file(running=True)
 
     def _setup_ipc(self) -> None:
-        QtNetwork.QLocalServer.removeServer(IPC_SOCKET_NAME)
-        if self._ipc_server.listen(IPC_SOCKET_NAME):
+        sock_path = get_control_socket_path()
+        if sock_path.is_symlink():
+            raise PermissionError(f"Refusing symlinked control socket: {sock_path}")
+        if sock_path.exists():
+            # Never remove a live owned instance's socket blindly
+            probe = _try_signal_existing_instance("status")
+            if probe is not None:
+                return
+            try:
+                st = sock_path.lstat()
+                if st.st_uid != os.getuid():
+                    raise PermissionError(f"Refusing control socket owned by UID {st.st_uid}")
+                sock_path.unlink()
+            except FileNotFoundError:
+                pass
+
+        self._ipc_server.setSocketOptions(QtNetwork.QLocalServer.SocketOption.UserAccessOption)
+        if self._ipc_server.listen(str(sock_path)):
+            try:
+                os.chmod(sock_path, 0o600)
+            except OSError:
+                pass
             self._ipc_server.newConnection.connect(self._handle_ipc_connection)
 
     def _handle_ipc_connection(self) -> None:
@@ -233,8 +378,7 @@ class SpideyApp(QtCore.QObject):
 
         def _read() -> None:
             raw = bytes(conn.readAll()).decode("utf-8", errors="ignore").strip()
-            cmd = raw.lower()
-            reply = self._dispatch_ipc_command(cmd)
+            reply = self._dispatch_ipc_command(raw)
             try:
                 conn.write((reply + "\n").encode("utf-8"))
                 conn.flush()
@@ -246,7 +390,9 @@ class SpideyApp(QtCore.QObject):
         conn.readyRead.connect(_read)
 
     def _dispatch_ipc_command(self, cmd: str) -> str:
-        if cmd in ("status", "ping"):
+        raw = cmd.strip()
+        lower = raw.lower()
+        if lower in ("status", "ping"):
             return json.dumps(
                 {
                     "running": True,
@@ -255,47 +401,68 @@ class SpideyApp(QtCore.QObject):
                     "mic_muted": not self.window.mic_btn.isChecked(),
                     "mode": self.window._mode,
                     "model": self.cfg.model,
+                    "local_only": self.cfg.local_only_mode,
+                    "desktop_bridge": self.desktop_bridge.desktop_connected,
+                    "browser_bridge": self.desktop_bridge.browser_connected,
                 }
             )
-        if cmd in ("open", "restore", "show"):
-            self.window.show()
+        if lower.startswith("local:"):
+            # Plain direct local desktop command (works offline without Gemini/mic/capture)
+            query = raw.split(":", 1)[1].strip()
+            turn_id = self.coordinator.begin_user_turn(clear_stop=True)
+            scope = derive_action_scope(query, turn_id=turn_id)
+            tok = self.coordinator.make_token(turn_id=turn_id, timeout_sec=3.0)
+            out = self.router.try_handle_locally(query, scope, tok)
+            if out and out.handled_locally:
+                return json.dumps(out.result)
+            return json.dumps({"status": "unsupported", "message": "Command requires conversational execution."})
+        if lower in ("open", "restore", "show"):
+            self.window.showNormal()
             self.window.set_interface_mode("pill")
             self.window.raise_()
             self.window.activateWindow()
             return "ok:opened"
-        if cmd in ("activate", "toggle", "start_voice", "voice", "wake"):
-            self.window.show()
+        if lower == "toggle":
+            if self.window.isVisible() and not self.window.isMinimized():
+                self.window.showMinimized()
+                return "ok:minimized"
+            self.window.showNormal()
             self.window.set_interface_mode("pill")
             self.window.raise_()
-            if self.live is None:
+            self.window.activateWindow()
+            return "ok:opened"
+        if lower in ("activate", "start_voice", "voice", "wake"):
+            self.window.showNormal()
+            self.window.set_interface_mode("pill")
+            self.window.raise_()
+            if self.live is None and not self.cfg.local_only_mode:
                 QtCore.QTimer.singleShot(50, self.start_session)
             return "ok:voice"
-        if cmd in ("mute", "toggle_mute"):
+        if lower in ("mute", "toggle_mute"):
             self.window.mic_btn.toggle()
             return f"ok:muted={not self.window.mic_btn.isChecked()}"
-        if cmd in ("stop", "stop_task"):
+        if lower in ("stop", "stop_task"):
             self._on_emergency_stop()
             return "ok:stopped"
-        if cmd == "history":
-            self.window.show()
+        if lower == "history":
+            self.window.showNormal()
             self.window.open_history_drawer()
             self.window.raise_()
             self.window.activateWindow()
             return "ok:history"
-        if cmd == "settings":
-            self.window.show()
+        if lower == "settings":
+            self.window.showNormal()
             self.window.raise_()
             QtCore.QTimer.singleShot(50, self.window.open_settings_dialog)
             return "ok:settings"
-        if cmd == "quit":
+        if lower == "quit":
             QtCore.QTimer.singleShot(30, self.qt_app.quit)
             return "ok:quitting"
-        return f"error:unknown_command:{cmd}"
+        return f"error:unknown_command:{lower}"
 
     def _setup_tray(self) -> None:
         self.tray: Optional[QtWidgets.QSystemTrayIcon] = None
         if is_gnome_extension_enabled():
-            # Native GNOME Shell top-panel extension owns the panel indicator -> avoid duplicate tray icon
             return
         if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
             return
@@ -335,7 +502,9 @@ class SpideyApp(QtCore.QObject):
         self._start_dormant_listener()
 
     def _start_dormant_listener(self) -> None:
-        if self.live is not None:
+        if self.live is not None or self.cfg.local_only_mode:
+            if self.cfg.local_only_mode:
+                self.bridge.status_changed.emit("local_only", "Local-only · Offline")
             return
         if not self.cfg.wake_word_enabled or not self.wake_detector.is_available:
             self.bridge.status_changed.emit("dormant", "Dormant · Click Wake")
@@ -370,7 +539,7 @@ class SpideyApp(QtCore.QObject):
 
     @QtCore.Slot()
     def _on_wake_triggered(self) -> None:
-        if self.live is None:
+        if self.live is None and not self.cfg.local_only_mode:
             self.log.info("Local 'Spidey' wake word detected.")
             for core in (self.window.orb, self.window.pip_core, self.window.mini_core):
                 core.trigger_activation_emphasis()
@@ -403,14 +572,23 @@ class SpideyApp(QtCore.QObject):
     def _confirm_from_worker(self, title: str, detail: str) -> bool:
         self.sfx.play("permission")
         done = threading.Event()
+        self.coordinator.register_blocker(done)
         result_box = {"approved": False}
-        self.bridge.confirm_requested.emit(title, detail, result_box, done)
-        done.wait(timeout=120.0)
+        try:
+            self.bridge.confirm_requested.emit(title, detail, result_box, done)
+            done.wait(timeout=120.0)
+        finally:
+            self.coordinator.unregister_blocker(done)
+        if self.coordinator.stopped:
+            return False
         return bool(result_box.get("approved", False))
 
     @QtCore.Slot()
     def start_session(self) -> None:
         if self.live is not None:
+            return
+        if self.cfg.local_only_mode:
+            self.window.append_feed("system", "Local-only mode is active; cloud Gemini Live session will not start.")
             return
 
         if not self.cfg.resolved_api_key():
@@ -438,32 +616,41 @@ class SpideyApp(QtCore.QObject):
             self.window.ctrl_btn.setChecked(self.cfg.allow_desktop_control)
 
         self._stop_dormant_listener()
-        self.bridge.status_changed.emit("connecting", "Opening Wayland portals...")
+        self.bridge.status_changed.emit("connecting", "Preparing session...")
         self.qt_app.processEvents()
 
+        want_screencast = bool(self.window.screen_btn.isChecked())
+        want_control = bool(self.cfg.allow_desktop_control)
+        portal: Optional[DesktopPortalSession] = None
+        screen_cap: Optional[PipeWireScreenCapture] = None
+        input_ctrl: Optional[WaylandInputController] = None
+        stream_mapper: Optional[Callable[[float, float], Tuple[float, float]]] = None
+
         try:
-            portal = DesktopPortalSession()
-            grants = portal.open(
-                screencast=True,
-                remote_desktop=self.cfg.allow_desktop_control,
-                restore_token=self.cfg.portal_restore_token,
-                timeout_sec=90.0,
-            )
-            if grants.restore_token:
-                self.cfg.portal_restore_token = grants.restore_token
-                self.cfg.save()
+            if want_screencast or want_control:
+                portal = DesktopPortalSession()
+                grants = portal.open(
+                    screencast=want_screencast,
+                    remote_desktop=want_control,
+                    restore_token=self.cfg.portal_restore_token,
+                    timeout_sec=90.0,
+                )
+                if grants.restore_token:
+                    self.cfg.portal_restore_token = grants.restore_token
+                    self.cfg.save()
 
-            stream = grants.streams[0]
-            screen_cap = PipeWireScreenCapture(grants.pipewire_fd, stream.node_id)
-            screen_cap.start()
-            screen_cap.wait_for_frame(timeout_sec=5.0)
+                if want_control and grants.eis_fd is not None:
+                    eis_fd = grants.eis_fd
+                    grants.eis_fd = None
+                    input_ctrl = WaylandInputController(eis_fd)
+                    input_ctrl.start(timeout_sec=5.0)
 
-            input_ctrl: Optional[WaylandInputController] = None
-            if self.cfg.allow_desktop_control and grants.eis_fd is not None:
-                eis_fd = grants.eis_fd
-                grants.eis_fd = None
-                input_ctrl = WaylandInputController(eis_fd)
-                input_ctrl.start(timeout_sec=5.0)
+                if want_screencast and grants.pipewire_fd is not None:
+                    stream, stream_mapper = _bind_stream_to_region(grants, input_ctrl)
+                    if stream is not None:
+                        screen_cap = PipeWireScreenCapture(grants.pipewire_fd, stream.node_id)
+                        screen_cap.start()
+                        screen_cap.wait_for_frame(timeout_sec=5.0)
 
             aec_active = False
             if self.cfg.echo_cancellation:
@@ -497,14 +684,10 @@ class SpideyApp(QtCore.QObject):
             )
             self.dsp.reset()
 
-            executor = DesktopActionExecutor(
-                input_ctrl,
-                screen_cap,
-                task_manager=self.task_manager,
-                allow_desktop_control=self.cfg.allow_desktop_control,
-                require_confirm_consequential=self.cfg.require_confirm_consequential,
-                confirm_callback=self._confirm_from_worker,
-                on_action=self._on_tool_action,
+            executor = self._make_executor(
+                input_ctrl=input_ctrl,
+                screen_cap=screen_cap,
+                stream_to_logical=stream_mapper,
             )
 
             mic = MicrophoneCapture(
@@ -521,6 +704,7 @@ class SpideyApp(QtCore.QObject):
                 screen_cap,
                 mic,
                 speaker,
+                coordinator=self.coordinator,
                 conversation_manager=self.conversation_manager,
                 context_manager=self.context_manager,
                 task_manager=self.task_manager,
@@ -531,6 +715,13 @@ class SpideyApp(QtCore.QObject):
                 on_spk_level=lambda l: self.bridge.spk_level_changed.emit(l),
                 on_speech_state=lambda s: self.bridge.speech_state_changed.emit(s),
                 on_error=self._on_live_error,
+                on_budget_alert=lambda mins: QtCore.QTimer.singleShot(
+                    0,
+                    lambda: self.window.append_feed(
+                        "system",
+                        f"Session budget notice: active Live session reached {mins:.1f} min.",
+                    ),
+                ),
             )
 
             self.portal = portal
@@ -543,12 +734,21 @@ class SpideyApp(QtCore.QObject):
 
             mic.set_muted(not self.window.mic_btn.isChecked())
             mic.start()
-            live.set_screen_streaming(self.window.screen_btn.isChecked())
+            live.set_mic_muted(not self.window.mic_btn.isChecked())
+            live.set_screen_streaming(want_screencast and screen_cap is not None)
             live.start()
-            self._preview_timer.start(1000)
+            if want_screencast and screen_cap is not None:
+                self._preview_timer.start(1000)
             self._inactivity_timer.start()
             self.sfx.play("connected")
-            self.log.info("SPIDEY active session started (AEC=%s, model=%s).", aec_active, self.cfg.model)
+            self.log.info("SPIDEY active session started (AEC=%s, model=%s, screen=%s).", aec_active, self.cfg.model, want_screencast)
+
+            # Flush any queued initial typed requests that arrived while session was initializing
+            if self._pending_first_texts:
+                pending = list(self._pending_first_texts)
+                self._pending_first_texts.clear()
+                for txt in pending:
+                    QtCore.QTimer.singleShot(250, lambda t=txt: self.live.send_text(t) if self.live else None)
 
         except PortalError as exc:
             self.sfx.play("error")
@@ -563,13 +763,20 @@ class SpideyApp(QtCore.QObject):
     def _on_active_mic_level(self, _pcm: bytes, level: float) -> None:
         self.bridge.mic_level_changed.emit(level)
 
-    def _on_tool_action(self, kind: str, summary: str, _x: Optional[float], _y: Optional[float]) -> None:
-        self.bridge.action_logged.emit(kind, summary)
+    def _on_tool_action(
+        self,
+        kind: str,
+        summary: str,
+        _x: Optional[float],
+        _y: Optional[float],
+        status: str = "verified",
+    ) -> None:
+        self.bridge.action_logged.emit(kind, f"{summary} ({status})")
         self.memory.log_task(
             self.current_session_id,
             kind,
             summary,
-            "executed",
+            status,
             temporary=self.cfg.temporary_mode,
         )
 
@@ -591,7 +798,6 @@ class SpideyApp(QtCore.QObject):
         self.bridge.history_dirty.emit()
 
     def _run_periodic_retention(self) -> None:
-        # Run DB cleanup safely without vacuuming during active speech/playback
         active_audio = bool(self.live is not None and (self.speaker and self.speaker.playback_state()[0]))
         res = self.memory.run_retention_cleanup(
             retention_days=self.cfg.retention_days,
@@ -615,7 +821,7 @@ class SpideyApp(QtCore.QObject):
 
     @QtCore.Slot()
     def _refresh_preview(self) -> None:
-        if self.screen_cap is None:
+        if self.screen_cap is None or not self.window.screen_btn.isChecked():
             return
         jpeg = self.screen_cap.get_latest_jpeg(max_width=400, quality=65)
         if jpeg is not None:
@@ -625,6 +831,8 @@ class SpideyApp(QtCore.QObject):
     def _on_mic_toggled(self, enabled: bool) -> None:
         if self.mic is not None:
             self.mic.set_muted(not enabled)
+        if self.live is not None:
+            self.live.set_mic_muted(not enabled)
         if self.dormant_mic is not None:
             self.dormant_mic.set_muted(not enabled)
             self.wake_detector.set_enabled(enabled and self.cfg.wake_word_enabled)
@@ -634,27 +842,91 @@ class SpideyApp(QtCore.QObject):
     def _on_screen_toggled(self, enabled: bool) -> None:
         if self.live is not None:
             self.live.set_screen_streaming(enabled)
+        if not enabled:
+            self._preview_timer.stop()
+            self.coordinator.bump_sharing()
+            if self.screen_cap is not None:
+                self.screen_cap.stop()
+                self.screen_cap = None
+            if self.executor is not None:
+                self.executor.screen_cap = None
+        else:
+            if self.live is not None and self.screen_cap is None and self.portal and self.portal.grants and self.portal.grants.pipewire_fd is not None:
+                stream, mapper = _bind_stream_to_region(self.portal.grants, self.input_ctrl)
+                if stream is not None:
+                    self.screen_cap = PipeWireScreenCapture(self.portal.grants.pipewire_fd, stream.node_id)
+                    self.screen_cap.start()
+                    if self.executor:
+                        self.executor.screen_cap = self.screen_cap
+                        self.executor.stream_to_logical = mapper
+                    if self.live:
+                        self.live.screen_cap = self.screen_cap
+                    self._preview_timer.start(1000)
 
     @QtCore.Slot(bool)
     def _on_control_toggled(self, enabled: bool) -> None:
+        self.router.allow_desktop_control = enabled
         if self.executor is not None:
             self.executor.allow_desktop_control = enabled
 
     @QtCore.Slot()
     def _on_emergency_stop(self) -> None:
+        if self.desktop_bridge.desktop_connected:
+            threading.Thread(
+                target=lambda: self.desktop_bridge.request_desktop("guide", {"action": "clear_all"}, timeout_sec=0.5),
+                daemon=True,
+            ).start()
         if self.live is not None:
             self.live.emergency_stop()
         elif self.executor is not None:
-            self.executor.interrupt()
+            self.executor.interrupt("emergency_stop")
         if self.speaker is not None:
             self.speaker.flush()
 
     @QtCore.Slot(str)
     def _on_text_submitted(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        turn_id = self.coordinator.begin_user_turn(clear_stop=False)
+        scope = derive_action_scope(clean, turn_id=turn_id)
+
+        # Route deterministic local desktop/browser/query/stop commands BEFORE starting Gemini/portals/mic!
+        if scope.kind in (
+            ActionScopeKind.STOP_ONLY,
+            ActionScopeKind.LOCAL_QUERY,
+            ActionScopeKind.SWITCH_ONLY,
+            ActionScopeKind.BROWSER_TAB_ONLY,
+            ActionScopeKind.WORKSPACE_NAV,
+            ActionScopeKind.CREATE_WORKSPACE,
+            ActionScopeKind.OPEN_APP,
+            ActionScopeKind.OPEN_NEW_WINDOW,
+        ):
+            tok = self.coordinator.make_token(turn_id=turn_id, timeout_sec=4.0)
+            outcome = self.router.try_handle_locally(clean, scope, tok)
+            if outcome and outcome.handled_locally:
+                if outcome.reply_text and not outcome.silent:
+                    self.window.append_feed("spidey", outcome.reply_text)
+                if not self.cfg.temporary_mode:
+                    if self.current_session_id is None:
+                        self.current_session_id = self.memory.create_session("New Conversation")
+                    self.memory.append_message(self.current_session_id, "user", clean, temporary=False)
+                    if outcome.reply_text:
+                        self.memory.append_message(self.current_session_id, "spidey", outcome.reply_text, temporary=False)
+                return
+
+        if self.cfg.local_only_mode:
+            self.window.append_feed(
+                "spidey",
+                "Local-only mode is enabled: I can switch windows, workspaces, and paired tabs offline. Turn off Local-only mode in Settings to chat with Gemini.",
+            )
+            return
+
         if self.live is None:
+            self._pending_first_texts.append(clean)
             self.start_session()
-        if self.live is not None:
-            self.live.send_text(text)
+            return
+        self.live.send_text(clean)
 
     @QtCore.Slot()
     def _on_new_conversation(self) -> None:
@@ -694,10 +966,21 @@ class SpideyApp(QtCore.QObject):
         self.sfx.enabled = self.cfg.sfx_enabled
         self.sfx.volume = self.cfg.sfx_volume
         self.wake_detector.set_sensitivity(self.cfg.wake_word_sensitivity)
+        self.router.allow_desktop_control = self.cfg.allow_desktop_control
+        self.router.allow_browser_bridge = self.cfg.allow_browser_bridge
         if self.executor is not None:
             self.executor.allow_desktop_control = self.cfg.allow_desktop_control
+            self.executor.allow_browser_bridge = self.cfg.allow_browser_bridge
             self.executor.require_confirm_consequential = self.cfg.require_confirm_consequential
-        if self.live is None:
+            self.executor.action_speed = self.cfg.action_speed
+            self.executor.set_local_only(self.cfg.local_only_mode)
+
+        if self.cfg.local_only_mode:
+            self._stop_dormant_listener()
+            if self.live is not None:
+                self.sleep_session(play_chime=False)
+            self.bridge.status_changed.emit("local_only", "Local-only · Offline")
+        elif self.live is None:
             self._stop_dormant_listener()
             self._start_dormant_listener()
         self._write_state_file(running=True)
@@ -706,6 +989,9 @@ class SpideyApp(QtCore.QObject):
     def sleep_session(self, play_chime: bool = True) -> None:
         self._preview_timer.stop()
         self._inactivity_timer.stop()
+        self.coordinator.trigger_stop("sleep_session")
+        self.mutation_queue.cancel_and_drain("sleep_session")
+        self.approvals.revoke_all()
         if play_chime and self.speaker is not None:
             self.sfx.play("sleep")
             time.sleep(0.28)
@@ -729,7 +1015,7 @@ class SpideyApp(QtCore.QObject):
         if self.portal is not None:
             self.portal.close()
             self.portal = None
-        self.executor = None
+        self.executor = self._make_executor(input_ctrl=None, screen_cap=None)
         self._start_dormant_listener()
 
     @QtCore.Slot()
@@ -738,26 +1024,42 @@ class SpideyApp(QtCore.QObject):
         self._theme_watcher.stop()
         self._stop_dormant_listener()
         self.sleep_session(play_chime=False)
+        self.desktop_bridge.stop()
+        self.mutation_queue.close()
         self._current_state = "offline"
         self._write_state_file(running=False)
         self.memory.close()
         if self._ipc_server.isListening():
             self._ipc_server.close()
+        try:
+            sock_p = get_control_socket_path()
+            if sock_p.exists():
+                sock_p.unlink()
+        except OSError:
+            pass
 
 
 def _try_signal_existing_instance(cmd: str) -> Optional[str]:
-    sock = QtNetwork.QLocalSocket()
-    sock.connectToServer(IPC_SOCKET_NAME)
-    if sock.waitForConnected(250):
-        sock.write(cmd.encode("utf-8"))
-        sock.flush()
-        sock.waitForBytesWritten(250)
-        if sock.waitForReadyRead(400):
-            resp = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
-        else:
-            resp = "ok"
-        sock.disconnectFromServer()
-        return resp
+    candidates = []
+    try:
+        candidates.append(str(get_control_socket_path()))
+    except Exception:
+        pass
+    candidates.append(LEGACY_IPC_SOCKET_NAME)
+
+    for target in candidates:
+        sock = QtNetwork.QLocalSocket()
+        sock.connectToServer(target)
+        if sock.waitForConnected(250):
+            sock.write(cmd.encode("utf-8"))
+            sock.flush()
+            sock.waitForBytesWritten(250)
+            if sock.waitForReadyRead(400):
+                resp = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+            else:
+                resp = "ok"
+            sock.disconnectFromServer()
+            return resp
     return None
 
 
@@ -765,7 +1067,10 @@ def main() -> int:
     args = [a.lower() for a in sys.argv[1:]]
     ipc_cmd = "open"
     post_launch_cmd: Optional[str] = None
-    if "--activate" in args or "--toggle" in args or "--voice" in args:
+    if "--toggle" in args:
+        ipc_cmd = "toggle"
+        post_launch_cmd = "open"
+    elif "--activate" in args or "--voice" in args:
         ipc_cmd = "start_voice"
         post_launch_cmd = "start_voice"
     elif "--history" in args:

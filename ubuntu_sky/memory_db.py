@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ubuntu_sky.config import CONFIG_DIR, LOG_PATH, MEMORY_DB_PATH
+from ubuntu_sky.config import get_config_dir, get_log_path, get_memory_db_path
 
 DEFAULT_RETENTION_DAYS = 15
 
@@ -96,9 +96,13 @@ def _dir_size_bytes(path: Path) -> int:
 class MemoryStore:
     """Thread-safe SQLite + FTS5 memory store with rolling 15-day retention and storage telemetry."""
 
-    def __init__(self, db_path: Path = MEMORY_DB_PATH) -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else get_memory_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.db_path.parent, 0o700)
+        except OSError:
+            pass
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -171,6 +175,20 @@ class MemoryStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS action_outcomes (
+                    request_id TEXT PRIMARY KEY,
+                    task_id TEXT,
+                    step_index INTEGER,
+                    action_name TEXT NOT NULL,
+                    target_ref TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_action_outcomes_task_step
+                    ON action_outcomes(task_id, step_index, updated_at);
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     content, role, session_id UNINDEXED
                 );
@@ -603,6 +621,19 @@ class MemoryStore:
                 if cur_old_logs.rowcount and cur_old_logs.rowcount > 0:
                     removed_logs += cur_old_logs.rowcount
 
+                cur_old_outcomes = self._conn.execute(
+                    """
+                    DELETE FROM action_outcomes
+                    WHERE updated_at < ?
+                      AND (task_id IS NULL OR task_id NOT IN (
+                          SELECT task_id FROM tasks WHERE status IN ('pending','planning','executing','paused','awaiting_clarification','awaiting_confirmation')
+                      ))
+                    """,
+                    (cutoff,),
+                )
+                if cur_old_outcomes.rowcount and cur_old_outcomes.rowcount > 0:
+                    removed_logs += cur_old_outcomes.rowcount
+
                 # Clean up finished (completed/cancelled/failed) tasks past retention; keep unfinished tasks!
                 self._conn.execute(
                     "DELETE FROM tasks WHERE status IN ('completed', 'cancelled', 'failed') AND updated_at < ?",
@@ -650,8 +681,9 @@ class MemoryStore:
         wal_size = _dir_size_bytes(wal_path) + _dir_size_bytes(shm_path)
         db_total = db_main + wal_size
 
-        total_spidey = _dir_size_bytes(CONFIG_DIR) + _dir_size_bytes(LOG_PATH)
-        if self.db_path.parent != CONFIG_DIR:
+        cfg_dir = get_config_dir()
+        total_spidey = _dir_size_bytes(cfg_dir) + _dir_size_bytes(get_log_path())
+        if self.db_path.parent != cfg_dir:
             total_spidey += db_total
 
         return StorageStats(

@@ -27,8 +27,10 @@ def is_vosk_model_installed() -> bool:
     return d.is_dir() and ((d / "am" / "final.mdl").exists() or (d / "conf" / "model.conf").exists())
 
 
-def download_vosk_model(progress_cb: Optional[Callable[[str], None]] = None) -> Path:
-    """Downloads and extracts the lightweight ~40 MB Vosk English model for local wake word."""
+def download_vosk_model(progress_cb: Optional[Callable[[str], None]] = None, *, local_only: bool = False) -> Path:
+    """Downloads and extracts the lightweight ~40 MB Vosk English model unless local_only is enabled."""
+    if local_only:
+        raise RuntimeError("Downloads are disabled in local-only mode.")
     MODEL_BASE_DIR.mkdir(parents=True, exist_ok=True)
     target = get_vosk_model_dir()
     if is_vosk_model_installed():
@@ -129,6 +131,7 @@ class LocalWakeWordDetector:
 
 
 GNOME_CUSTOM_BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/spidey-activate/"
+GNOME_STOP_BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/spidey-stop/"
 GNOME_MEDIA_KEYS_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
 GNOME_CUSTOM_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
 
@@ -171,7 +174,13 @@ def check_shortcut_conflicts(accel: str) -> List[str]:
     return conflicts
 
 
-def register_gnome_shortcut(accel: str, command: str) -> Tuple[bool, str]:
+def register_gnome_shortcut(
+    accel: str,
+    command: str,
+    *,
+    binding_path: str = GNOME_CUSTOM_BASE,
+    label: str = "SPIDEY Assistant",
+) -> Tuple[bool, str]:
     """Registers a native GNOME custom keybinding invoking the single-instance SPIDEY trigger."""
     if not shutil.which("gsettings"):
         return False, "gsettings tool not available."
@@ -192,8 +201,8 @@ def register_gnome_shortcut(accel: str, command: str) -> Tuple[bool, str]:
             inner = raw_list[1:-1].strip()
             if inner:
                 paths = [p.strip().strip("'\"") for p in inner.split(",") if p.strip()]
-        if GNOME_CUSTOM_BASE not in paths:
-            paths.append(GNOME_CUSTOM_BASE)
+        if binding_path not in paths:
+            paths.append(binding_path)
             formatted = "[" + ", ".join(f"'{p}'" for p in paths) + "]"
             subprocess.run(
                 ["gsettings", "set", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings", formatted],
@@ -201,10 +210,20 @@ def register_gnome_shortcut(accel: str, command: str) -> Tuple[bool, str]:
                 timeout=2,
             )
 
-        schema_with_path = f"{GNOME_CUSTOM_SCHEMA}:{GNOME_CUSTOM_BASE}"
-        subprocess.run(["gsettings", "set", schema_with_path, "name", "SPIDEY Assistant"], check=True, timeout=2)
+        schema_with_path = f"{GNOME_CUSTOM_SCHEMA}:{binding_path}"
+        subprocess.run(["gsettings", "set", schema_with_path, "name", label], check=True, timeout=2)
         subprocess.run(["gsettings", "set", schema_with_path, "command", command], check=True, timeout=2)
         subprocess.run(["gsettings", "set", schema_with_path, "binding", accel], check=True, timeout=2)
         return True, f"Registered GNOME shortcut {accel}"
     except Exception as exc:
         return False, f"Could not register GNOME shortcut: {exc}"
+
+
+def register_gnome_stop_shortcut(accel: str, stop_command: str) -> Tuple[bool, str]:
+    """Registers a conflict-checked global GNOME Emergency STOP accelerator independent of window focus."""
+    return register_gnome_shortcut(
+        accel,
+        stop_command,
+        binding_path=GNOME_STOP_BASE,
+        label="SPIDEY Emergency Stop",
+    )

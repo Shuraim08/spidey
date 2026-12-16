@@ -37,6 +37,7 @@ class PipeWireScreenCapture:
         self._appsink = None
         self._lock = threading.Lock()
         self._latest_rgb: Optional[Tuple[bytes, int, int, float]] = None
+        self._jpeg_cache: Optional[Tuple[float, int, int, Tuple[bytes, int, int, int, int]]] = None
         self._frame_event = threading.Event()
         self._running = False
         self._error: Optional[str] = None
@@ -130,24 +131,44 @@ class PipeWireScreenCapture:
             img = Image.frombytes("RGB", (width, height), raw, "raw", "RGB", stride, 1)
         return CapturedFrame(image=img, width=width, height=height, timestamp=ts)
 
+    def clear_cached_frame(self) -> None:
+        """Immediately purges cached RGB and JPEG frames when screen sharing is toggled off."""
+        with self._lock:
+            self._latest_rgb = None
+            self._jpeg_cache = None
+
     def get_latest_jpeg(
         self,
         max_width: int = 1280,
         quality: int = 75,
     ) -> Optional[Tuple[bytes, int, int, int, int]]:
-        """Returns (jpeg_bytes, encoded_w, encoded_h, orig_w, orig_h) or None."""
-        frame = self.get_latest_frame()
-        if frame is None:
+        """Returns (jpeg_bytes, encoded_w, encoded_h, orig_w, orig_h), caching identical frame encodes."""
+        with self._lock:
+            item = self._latest_rgb
+            cache = self._jpeg_cache
+        if item is None:
             return None
-        img = frame.image
-        orig_w, orig_h = frame.width, frame.height
+        raw, width, height, ts = item
+        if cache is not None and cache[0] == ts and cache[1] == max_width and cache[2] == quality:
+            return cache[3]
+
+        stride = len(raw) // height if height > 0 else width * 3
+        if stride == width * 3:
+            img = Image.frombytes("RGB", (width, height), raw)
+        else:
+            img = Image.frombytes("RGB", (width, height), raw, "raw", "RGB", stride, 1)
+        orig_w, orig_h = width, height
         if max_width > 0 and orig_w > max_width:
             scale = max_width / float(orig_w)
             new_h = max(1, int(round(orig_h * scale)))
             img = img.resize((max_width, new_h), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality, optimize=False)
-        return buf.getvalue(), img.width, img.height, orig_w, orig_h
+        res = (buf.getvalue(), img.width, img.height, orig_w, orig_h)
+        with self._lock:
+            if self._latest_rgb is item:
+                self._jpeg_cache = (ts, max_width, quality, res)
+        return res
 
     @property
     def last_error(self) -> Optional[str]:
@@ -155,6 +176,7 @@ class PipeWireScreenCapture:
 
     def stop(self) -> None:
         self._running = False
+        self.clear_cached_frame()
         self._frame_event.set()
         if self._pipeline is not None:
             try:

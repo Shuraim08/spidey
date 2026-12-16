@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import time
 from typing import Callable, Deque, List, Optional
 
 import numpy as np
@@ -85,6 +86,7 @@ class AudioIntelligenceProcessor:
         self._barge_confirmed_this_turn = False
         self._echo_reject_streak = 0
         self._cough_reject_streak = 0
+        self._last_speech_frame_mono = 0.0
 
         self.update_settings(
             mic_sensitivity=mic_sensitivity,
@@ -133,6 +135,7 @@ class AudioIntelligenceProcessor:
         self._tentative_ducking = False
         self._barge_confirmed_this_turn = False
         self._dynamic_eot_ms = None
+        self._last_speech_frame_mono = 0.0
 
     def _emit_diag(self, cat: str, detail: str) -> None:
         if self._on_diag is not None:
@@ -284,7 +287,9 @@ class AudioIntelligenceProcessor:
             if is_valid_speech:
                 self._speech_streak += 1
                 self._gap_count = 0
-                self._pending_frames.append(cleaned_i16)
+                self._last_speech_frame_mono = time.monotonic()
+                if len(self._pending_frames) < 40:
+                    self._pending_frames.append(cleaned_i16)
                 if ai_speaking and self._speech_streak >= 4 and not self._tentative_ducking:
                     self._tentative_ducking = True
                     barge_in_tentative = True
@@ -318,8 +323,11 @@ class AudioIntelligenceProcessor:
                     self._pre_roll.append(cleaned_i16)
         else:
             pcm_out = cleaned_i16
+            if len(self._pending_frames) < 40:
+                pass
             if is_valid_speech or (vad_speech and frame_rms >= max(0.004, self._noise_floor * 1.7) and not is_breath_or_impulse):
                 self._silence_frames = 0
+                self._last_speech_frame_mono = time.monotonic()
             else:
                 self._silence_frames += 1
                 if self._silence_frames >= hang_frames:

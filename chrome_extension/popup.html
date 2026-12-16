@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SPIDEY Chrome Bridge</title>
+  <style>
+    body { font-family: system-ui, sans-serif; width: 310px; margin: 12px; background: #161513; color: #F3ECE1; }
+    h3 { margin: 0 0 8px 0; color: #D8C4A5; font-size: 14px; }
+    p { font-size: 12px; line-height: 1.4; color: #cfc6b9; margin: 6px 0; }
+    code { font-size: 11px; background: #25231F; padding: 2px 4px; border-radius: 4px; }
+    button { width: 100%; margin-top: 6px; padding: 7px 10px; border-radius: 8px; border: 1px solid #B59A72; background: #25231F; color: #F3ECE1; cursor: pointer; font-weight: 600; }
+    button:hover { background: #332F28; }
+    .status { font-size: 12px; padding: 6px 8px; border-radius: 6px; background: #25231F; margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <h3>SPIDEY Private Tab Bridge</h3>
+  <div id="status" class="status">Checking bridge...</div>
+  <p>Zero cookies, history, downloads, content scripts, debugger API, or incognito access. Only normalized HTTP(S) hostnames and tab titles stay local unless sent in a Gemini conversation.</p>
+  <button id="btnChatgpt">Allow ChatGPT (chatgpt.com) only</button>
+  <button id="btnTabs">Allow general Tab Titles & Hostnames</button>
+  <button id="btnReconnect">Reconnect Native Host</button>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

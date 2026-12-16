@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Chrome Native Messaging executable entry point for SPIDEY."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ubuntu_sky.browser_host import run_stdio_bridge_loop
+
+if __name__ == "__main__":
+    raise SystemExit(run_stdio_bridge_loop())

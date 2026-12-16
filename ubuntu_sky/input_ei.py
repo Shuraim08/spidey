@@ -485,14 +485,22 @@ class WaylandInputController:
 
         for i in range(max(1, clicks)):
             if cancel_event is not None and cancel_event.is_set():
-                return
+                raise InterruptedError("Click cancelled.")
+            pressed_btn = False
             with self._lock:
                 rc1 = self._ei.lib.sky_ei_pointer_button(self._ctx, code, True)
-            time.sleep(0.04)
-            with self._lock:
-                rc2 = self._ei.lib.sky_ei_pointer_button(self._ctx, code, False)
-            if rc1 != 0 or rc2 != 0:
-                raise RuntimeError("Pointer button device is not ready.")
+                if rc1 == 0:
+                    pressed_btn = True
+            try:
+                if rc1 != 0:
+                    raise RuntimeError("Pointer button device is not ready.")
+                time.sleep(0.04)
+            finally:
+                if pressed_btn:
+                    with self._lock:
+                        rc2 = self._ei.lib.sky_ei_pointer_button(self._ctx, code, False)
+                    if rc2 != 0:
+                        raise RuntimeError("Pointer button release failed.")
             if i + 1 < clicks:
                 time.sleep(0.08)
 
@@ -565,37 +573,71 @@ class WaylandInputController:
             return (kc, shift, False)
         return None
 
+    def can_type_text(self, text: str) -> Tuple[bool, List[str]]:
+        """Preflights every character against the active XKB/US keymap before sending any keystrokes."""
+        missing: List[str] = []
+        for ch in text:
+            if self._resolve_char(ch) is None:
+                if ch not in missing:
+                    missing.append(ch)
+        return (len(missing) == 0), missing
+
     def type_text(
         self,
         text: str,
         char_delay: float = 0.018,
         cancel_event: Optional[threading.Event] = None,
     ) -> int:
-        """Types text via libei evdev key events. Returns number of characters typed."""
+        """Preflights and types text via libei evdev key events. Aborts before any typing if unmapped."""
+        ok, missing = self.can_type_text(text)
+        if not ok:
+            raise ValueError(
+                f"Cannot type text cleanly: unmapped characters {missing!r} for active keyboard layout."
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Typing cancelled before start.")
         typed = 0
         for ch in text:
             if cancel_event is not None and cancel_event.is_set():
-                break
+                raise InterruptedError("Typing interrupted mid-string.")
             mapping = self._resolve_char(ch)
             if mapping is None:
-                continue
+                raise ValueError(f"Unmapped character {ch!r}")
             kc, shift, altgr = mapping
+            key_down = False
+            shift_down = False
+            altgr_down = False
             try:
                 if shift:
                     self._key_event(EVDEV_KEYS["leftshift"], True)
+                    shift_down = True
                     time.sleep(0.008)
                 if altgr:
                     self._key_event(EVDEV_KEYS["rightalt"], True)
+                    altgr_down = True
                     time.sleep(0.008)
                 self._key_event(kc, True)
+                key_down = True
                 time.sleep(0.012)
                 self._key_event(kc, False)
+                key_down = False
                 typed += 1
             finally:
-                if altgr:
-                    self._key_event(EVDEV_KEYS["rightalt"], False)
-                if shift:
-                    self._key_event(EVDEV_KEYS["leftshift"], False)
+                if key_down:
+                    try:
+                        self._key_event(kc, False)
+                    except Exception:
+                        pass
+                if altgr_down:
+                    try:
+                        self._key_event(EVDEV_KEYS["rightalt"], False)
+                    except Exception:
+                        pass
+                if shift_down:
+                    try:
+                        self._key_event(EVDEV_KEYS["leftshift"], False)
+                    except Exception:
+                        pass
             if char_delay > 0:
                 time.sleep(char_delay)
         return typed
@@ -627,7 +669,10 @@ class WaylandInputController:
             time.sleep(0.03)
         finally:
             for c in reversed(pressed):
-                self._key_event(c, False)
+                try:
+                    self._key_event(c, False)
+                except Exception:
+                    pass
                 time.sleep(0.01)
 
     def close(self) -> None:

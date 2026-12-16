@@ -35,11 +35,11 @@ PRESET_VOICE_OPTIONS: List[VoiceOption] = [
 ]
 
 
-def discover_live_models_and_voices(api_key: str) -> tuple[List[str], List[str]]:
-    """Queries Gemini API v1beta for live-capable models and prebuilt voices if key is set."""
+def discover_live_models_and_voices(api_key: str, *, local_only: bool = False) -> tuple[List[str], List[str]]:
+    """Queries Gemini API v1beta for live-capable models and prebuilt voices unless local_only is set."""
     models = list(SUPPORTED_LIVE_MODELS)
     voices = [v.name for v in PRESET_VOICE_OPTIONS]
-    if not api_key:
+    if local_only or not api_key:
         return models, voices
 
     try:
@@ -72,20 +72,26 @@ def preview_voice_async(
     model: str,
     voice_name: str,
     speaker_device: str = "",
+    local_only: bool = False,
     on_done: Optional[Callable[[bool, str], None]] = None,
 ) -> None:
-    """Auditions the selected Gemini Live voice (or plays soft offline tone if no API key)."""
+    """Auditions the selected Gemini Live voice (or plays soft offline tone in local-only/no-key mode)."""
 
     def _worker() -> None:
         spk = AudioPlayback(device=speaker_device or None)
         try:
             spk.start()
-            if not api_key:
+            if local_only or not api_key:
                 pcm, dur = _synth_chime([(0.0, 0.16, 440.0), (0.12, 0.24, 554.37)], volume=0.5)
                 spk.mark_external_playback(dur)
                 spk.write(pcm)
                 if on_done:
-                    on_done(True, f"Played offline chime (add GEMINI_API_KEY to hear {voice_name}).")
+                    msg = (
+                        f"Played offline chime (local-only mode active; voice {voice_name})."
+                        if local_only
+                        else f"Played offline chime (add GEMINI_API_KEY to hear {voice_name})."
+                    )
+                    on_done(True, msg)
                 return
 
             async def _fetch_sample() -> bool:

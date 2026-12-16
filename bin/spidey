@@ -6,13 +6,20 @@ from __future__ import annotations
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 PROJECT_DIR = Path("/home/shuraim/Desktop/BABU/projects /Ubuntu-Sky")
 RUN_SH = PROJECT_DIR / "run.sh"
-IPC_PATH = "/tmp/spidey-ubuntu-assistant-ipc"
+LEGACY_IPC_PATH = "/tmp/spidey-ubuntu-assistant-ipc"
+
+
+def _control_socket_path() -> Path:
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    base = Path(rt) if rt else Path(f"/tmp/spidey-runtime-{os.getuid()}")
+    return base / "spidey" / "control.sock"
 
 
 def _state_file() -> Path:
@@ -20,30 +27,42 @@ def _state_file() -> Path:
     return Path(rt) / "spidey-state.json" if rt else Path(f"/tmp/spidey-state-{os.getuid()}.json")
 
 
-def send_ipc(cmd: str, timeout: float = 0.6) -> str | None:
-    if not Path(IPC_PATH).exists():
-        return None
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    try:
-        sock.connect(IPC_PATH)
-        sock.sendall(cmd.encode("utf-8"))
-        chunks = []
-        while True:
-            try:
-                data = sock.recv(4096)
-                if not data:
+def _verify_uid(sock: socket.socket) -> bool:
+    raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    _pid, uid, _gid = struct.unpack("3i", raw)
+    return uid == os.getuid()
+
+
+def send_ipc(cmd: str, timeout: float = 1.2) -> str | None:
+    candidates = [str(_control_socket_path()), LEGACY_IPC_PATH]
+    for path in candidates:
+        p = Path(path)
+        if not p.exists() or p.is_symlink():
+            continue
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(str(p))
+            if not _verify_uid(sock):
+                continue
+            sock.sendall((cmd[:4096]).encode("utf-8"))
+            chunks = []
+            while True:
+                try:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    if b"\n" in data:
+                        break
+                except socket.timeout:
                     break
-                chunks.append(data)
-                if b"\n" in data:
-                    break
-            except socket.timeout:
-                break
-        return b"".join(chunks).decode("utf-8", errors="ignore").strip() or "ok"
-    except OSError:
-        return None
-    finally:
-        sock.close()
+            return b"".join(chunks).decode("utf-8", errors="ignore").strip() or "ok"
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    return None
 
 
 def spawn_spidey(*args: str) -> None:
@@ -61,11 +80,13 @@ def main() -> int:
 
     if arg in ("-h", "--help", "help"):
         print(
-            "Usage: spidey [open|voice|mute|stop|history|settings|status|quit]\n"
+            "Usage: spidey [open|voice|mute|stop|switch <app>|workspace <n>|history|settings|status|quit]\n"
             "  open       Launch SPIDEY or restore its existing window (default)\n"
             "  voice      Launch/wake SPIDEY and start voice conversation\n"
             "  mute       Toggle microphone mute\n"
             "  stop       Immediately stop current task and flush audio\n"
+            "  switch     Switch locally to an existing window without opening or calling cloud AI\n"
+            "  workspace  Switch to numbered workspace (1-based)\n"
             "  history    Open SPIDEY conversation history\n"
             "  settings   Open SPIDEY settings\n"
             "  status     Print live SPIDEY status JSON\n"
@@ -104,6 +125,21 @@ def main() -> int:
         "quit": ("quit", []),
     }
 
+    if arg in ("switch", "workspace", "move"):
+        rest = " ".join(sys.argv[2:]).strip()
+        if arg == "switch":
+            cmd = f"local:switch back to {rest}" if rest else "local:return previous window"
+        elif arg == "workspace":
+            cmd = f"local:switch to workspace {rest}"
+        else:
+            cmd = f"local:move window to workspace {rest}"
+        resp = send_ipc(cmd, timeout=2.5)
+        if resp is None:
+            print(json.dumps({"status": "unavailable", "message": "SPIDEY desktop controller is not running."}))
+            return 1
+        print(resp)
+        return 0
+
     if arg not in cmd_map:
         print(f"Unknown command: {arg}. Run 'spidey --help'.", file=sys.stderr)
         return 2
@@ -115,6 +151,11 @@ def main() -> int:
 
     if ipc_cmd in ("stop_task", "quit"):
         return 0
+
+    # Avoid spawning app on unexpected IPC failure for non-launch commands if socket file existed
+    if _control_socket_path().exists():
+        print("SPIDEY control endpoint is unreachable or unowned.", file=sys.stderr)
+        return 1
 
     spawn_spidey(*launch_flags)
     return 0

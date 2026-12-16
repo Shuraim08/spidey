@@ -13,10 +13,28 @@ from dotenv import load_dotenv
 APP_NAME = "SPIDEY"
 INTERNAL_APP_ID = "ubuntu-sky"
 APP_DIR = Path(__file__).resolve().parent.parent
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ubuntu-sky"
-CONFIG_PATH = CONFIG_DIR / "config.json"
-MEMORY_DB_PATH = CONFIG_DIR / "spidey_memory.db"
-LOG_PATH = CONFIG_DIR / "spidey.log"
+
+
+def get_config_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ubuntu-sky"
+
+
+def get_config_path() -> Path:
+    return get_config_dir() / "config.json"
+
+
+def get_memory_db_path() -> Path:
+    return get_config_dir() / "spidey_memory.db"
+
+
+def get_log_path() -> Path:
+    return get_config_dir() / "spidey.log"
+
+
+CONFIG_DIR = get_config_dir()
+CONFIG_PATH = get_config_path()
+MEMORY_DB_PATH = get_memory_db_path()
+LOG_PATH = get_log_path()
 
 load_dotenv(APP_DIR / ".env", override=False)
 
@@ -93,9 +111,16 @@ class SkyConfig:
     # Desktop Control & Portals
     allow_desktop_control: bool = True
     require_confirm_consequential: bool = True
+    allow_browser_bridge: bool = True
+    allow_legacy_terminal_tool: bool = False
+    action_speed: str = "balanced"  # deliberate | balanced | fast
     portal_restore_token: str = ""
     mic_enabled_on_start: bool = True
-    screen_stream_on_start: bool = True
+    screen_stream_on_start: bool = False  # Default screen sharing OFF until explicit user consent/toggle
+    local_only_mode: bool = False
+    daily_quota_minutes: float = 0.0
+    double_esc_stop_enabled: bool = False
+    desktop_pairing_secret_hash: str = ""
 
     # Interface, Theme & Modes
     assistant_name: str = APP_NAME
@@ -130,9 +155,10 @@ class SkyConfig:
     @classmethod
     def load(cls) -> "SkyConfig":
         cfg = cls()
-        if CONFIG_PATH.exists():
+        cfg_path = get_config_path()
+        if cfg_path.exists():
             try:
-                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
                 for k, v in data.items():
                     if hasattr(cfg, k):
                         setattr(cfg, k, v)
@@ -151,18 +177,27 @@ class SkyConfig:
             cfg.model = env_model
         return cfg
 
-    def save(self) -> None:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        data = asdict(self)
-        # Keep API key in system keyring if available instead of plaintext JSON
-        if self.gemini_api_key:
-            if _keyring_set(self.gemini_api_key):
-                data["gemini_api_key"] = ""
-        CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    def save(self) -> bool:
+        """Persists non-secret config to XDG config JSON and stores API key strictly in GNOME Keyring."""
+        cfg_dir = get_config_dir()
+        cfg_path = get_config_path()
+        cfg_dir.mkdir(parents=True, exist_ok=True)
         try:
-            os.chmod(CONFIG_PATH, 0o600)
+            os.chmod(cfg_dir, 0o700)
         except OSError:
             pass
+        data = asdict(self)
+        # Never serialize API keys to plaintext JSON on disk even if keyring fails
+        data["gemini_api_key"] = ""
+        keyring_ok = True
+        if self.gemini_api_key:
+            keyring_ok = _keyring_set(self.gemini_api_key)
+        cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        try:
+            os.chmod(cfg_path, 0o600)
+        except OSError:
+            pass
+        return keyring_ok
 
     def resolved_api_key(self) -> str:
         if self.gemini_api_key.strip():

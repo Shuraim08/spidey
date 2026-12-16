@@ -9,7 +9,16 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const IPC_SOCKET_PATH = '/tmp/spidey-ubuntu-assistant-ipc';
+import {SpideyDesktopService} from './desktopService.js';
+
+function getControlSocketPath() {
+    const rt = GLib.get_user_runtime_dir();
+    if (rt && rt.length > 0)
+        return `${rt}/spidey/control.sock`;
+    return `/tmp/spidey-runtime-${GLib.get_user_name()}/spidey/control.sock`;
+}
+
+const LEGACY_IPC_SOCKET_PATH = '/tmp/spidey-ubuntu-assistant-ipc';
 const FALLBACK_RUN_SH = '/home/shuraim/Desktop/BABU/projects /Ubuntu-Sky/run.sh';
 
 const STATE_STYLE_CLASSES = [
@@ -248,13 +257,17 @@ class SpideyPanelIndicator extends PanelMenu.Button {
     }
 
     _dispatchAction(action) {
-        if (!GLib.file_test(IPC_SOCKET_PATH, GLib.FileTest.EXISTS)) {
+        const ctrlPath = GLib.file_test(getControlSocketPath(), GLib.FileTest.EXISTS)
+            ? getControlSocketPath()
+            : (GLib.file_test(LEGACY_IPC_SOCKET_PATH, GLib.FileTest.EXISTS) ? LEGACY_IPC_SOCKET_PATH : null);
+
+        if (!ctrlPath) {
             this._spawnFallback(action);
             return;
         }
 
         const client = new Gio.SocketClient();
-        const addr = Gio.UnixSocketAddress.new(IPC_SOCKET_PATH);
+        const addr = Gio.UnixSocketAddress.new(ctrlPath);
         client.connect_async(addr, null, (_src, res) => {
             try {
                 const conn = client.connect_finish(res);
@@ -324,6 +337,7 @@ class SpideyPanelIndicator extends PanelMenu.Button {
 
 export default class SpideyTopPanelExtension extends Extension {
     enable() {
+        this._desktopService = new SpideyDesktopService();
         this._indicator = new SpideyPanelIndicator(this);
         // Place immediately alongside Quick Settings (Wi-Fi, volume, battery) in top-right panel
         let pos = 0;
@@ -340,6 +354,10 @@ export default class SpideyTopPanelExtension extends Extension {
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
+        }
+        if (this._desktopService) {
+            this._desktopService.destroy();
+            this._desktopService = null;
         }
     }
 }

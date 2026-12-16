@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "SPIDEY Private Tab Bridge",
+  "version": "1.0.0",
+  "description": "Local-only Native Messaging bridge enabling SPIDEY to switch to existing Chrome tabs without duplicate URLs or incognito access.",
+  "incognito": "not_allowed",
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "optional_permissions": [
+    "tabs"
+  ],
+  "optional_host_permissions": [
+    "https://chatgpt.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SPIDEY Tab Bridge"
+  }
+}
