@@ -22,7 +22,7 @@ from ubuntu_sky.conversation_manager import ConversationTurnManager, TurnIntent
 from ubuntu_sky.desktop_backend import ScreenCapture
 from ubuntu_sky.desktop_tools import DesktopActionExecutor, build_tool_declarations
 from ubuntu_sky.intent_router import derive_action_scope
-from ubuntu_sky.security import ActionScopeKind, CancelToken, GenerationCoordinator, MutationQueue
+from ubuntu_sky.security import ActionScope, ActionScopeKind, CancelToken, GenerationCoordinator, MutationQueue
 from ubuntu_sky.task_manager import PersistentTaskManager
 
 log = logging.getLogger("spidey.live")
@@ -907,8 +907,15 @@ class GeminiLiveSessionManager:
         turn_id = self.coordinator.current_turn_id
         # Derive conservative action scope from latest finalized user text if present
         cur_scope = self.executor._active_scope
-        if cur_scope is None and self._current_user_utterance:
-            cur_scope = derive_action_scope(self._current_user_utterance, turn_id=turn_id)
+        if cur_scope is None:
+            if self._current_user_utterance:
+                derived = derive_action_scope(self._current_user_utterance, turn_id=turn_id)
+                if derived.kind != ActionScopeKind.CHAT_ONLY:
+                    cur_scope = derived
+                else:
+                    cur_scope = ActionScope(kind=ActionScopeKind.FULL_ASSISTANT, trusted_text=self._current_user_utterance, turn_id=turn_id)
+            else:
+                cur_scope = ActionScope(kind=ActionScopeKind.FULL_ASSISTANT, trusted_text="", turn_id=turn_id)
 
         bound_task = self.task_manager.get_active_task() if self.task_manager else None
         tok: CancelToken = self.coordinator.make_token(

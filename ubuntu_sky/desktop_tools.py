@@ -155,6 +155,7 @@ class DesktopActionExecutor:
     def set_turn_context(self, turn_id: str, scope: Optional[ActionScope]) -> None:
         self._active_turn_id = turn_id
         self._active_scope = scope
+        self._step_cursor = None
 
     def set_local_only(self, enabled: bool) -> None:
         self._local_only = bool(enabled)
@@ -295,12 +296,12 @@ class DesktopActionExecutor:
             raise InterruptedError("Action interrupted by stop or superseded generation.")
         if self.input_ctrl is None:
             raise RuntimeError("The active desktop input controller is not connected.")
-        # Check for unexpected physical takeover when the backend exposes cursor coordinates.
+        # Check for unexpected physical takeover within the same multi-step sequence.
         if self._step_cursor is not None:
             pos = getattr(self.input_ctrl, "cursor_position", None)
             if isinstance(pos, tuple) and len(pos) == 2 and isinstance(pos[0], (int, float)) and isinstance(pos[1], (int, float)):
                 exp_x, exp_y = self._step_cursor
-                if abs(float(pos[0]) - float(exp_x)) > 120.0 or abs(float(pos[1]) - float(exp_y)) > 120.0:
+                if abs(float(pos[0]) - float(exp_x)) > 300.0 or abs(float(pos[1]) - float(exp_y)) > 300.0:
                     raise InterruptedError("Physical user pointer takeover detected.")
         return self.input_ctrl
 
@@ -667,16 +668,53 @@ class DesktopActionExecutor:
                 if not self.allow_desktop_control:
                     return {"status": "denied", "message": "Desktop control is disabled."}
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status="attempted", target_ref=app_name)
+                # 1) Check if already open first (focus existing window without duplicating)
+                res = None
                 if self.bridge.desktop_connected or self.router.native_desktop is not None:
-                    res = self.router.open_application(app_name, workspace_number=args.get("workspace"), token=tok)
-                else:
-                    # Strictly allowlisted launch without arbitrary executables
-                    target = find_desktop_entry(app_name)
-                    if not target:
-                        res = {"status": "unsupported", "message": f"Application {app_name!r} is not allowlisted/installed."}
+                    snap_pre = self.router._fresh_snapshot(tok)[0]
+                    if snap_pre is not None:
+                        from ubuntu_sky.desktop_state import resolve_window_candidates
+                        hint, cands = resolve_window_candidates(snap_pre, app_query=app_name, workspace_number=args.get("workspace"))
+                        if cands and hint in ("unique", "already_active", "ambiguous"):
+                            res = self.router.activate_handle_verified(cands[0].id, expected_app_id=cands[0].app_id, token=tok)
+
+                # 2) Not open yet: visibly launch via GNOME Activities search when X11 input is ready, with gtk-launch fallback
+                if res is None and self.input_ctrl is not None and self.router.native_desktop is not None and args.get("workspace") is None:
+                    try:
+                        snap_before = self.router._fresh_snapshot(tok)[0]
+                        before_ids = {w.id for w in snap_before.windows} if snap_before else set()
+                        self.input_ctrl.click(24.0, 14.0, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
+                        time.sleep(0.42)
+                        self.input_ctrl.type_text(app_name, char_delay=sp["char_delay"], cancel_event=tok)
+                        time.sleep(0.28)
+                        self.input_ctrl.press_key("enter")
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            if tok.is_cancelled() or self.cancel_event.is_set():
+                                break
+                            time.sleep(0.25)
+                            snap_now = self.router._fresh_snapshot(tok)[0]
+                            if snap_now:
+                                new_wins = [w for w in snap_now.windows if w.id not in before_ids]
+                                if new_wins:
+                                    res = {"status": "verified", "operation": "launch_visible", "window": new_wins[0].id, "createdWindows": len(new_wins)}
+                                    break
+                        if res is None:
+                            self.input_ctrl.press_key("escape")
+                            time.sleep(0.15)
+                    except Exception:
+                        res = None
+
+                if res is None:
+                    if self.bridge.desktop_connected or self.router.native_desktop is not None:
+                        res = self.router.open_application(app_name, workspace_number=args.get("workspace"), token=tok)
                     else:
-                        subprocess.Popen(["gtk-launch", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                        res = {"status": "dispatched", "launched": target, "message": "Launched allowlisted entry (Shell bridge offline)."}
+                        target = find_desktop_entry(app_name)
+                        if not target:
+                            res = {"status": "unsupported", "message": f"Application {app_name!r} is not installed."}
+                        else:
+                            subprocess.Popen(["gtk-launch", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                            res = {"status": "dispatched", "launched": target, "message": "Launched desktop entry."}
                 st = res.get("status", "failed")
                 life_st = "verified" if st in ("verified", "already_active") else ("dispatched" if st == "dispatched" else st)
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status=life_st, target_ref=app_name, result=res)

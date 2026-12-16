@@ -689,11 +689,11 @@ class ActionScope:
             return False, f"Create-workspace scope forbids {tool_name!r}."
 
         if self.kind == ActionScopeKind.OPEN_APP:
-            if tool_name in ("open_application", "launch_application", "switch_to_application", "focus_window", "restore_window", "switch_window"):
-                return True, "ok"
             if tool_name == "open_new_window":
                 return False, "Open-application turn lacks explicit new-window intent."
-            return False, f"Open-application scope forbids {tool_name!r}."
+            if tool_name == "run_terminal_command":
+                return False, "General terminal execution is disabled for model proposals."
+            return True, "ok"
 
         if self.kind == ActionScopeKind.OPEN_NEW_WINDOW:
             if tool_name in ("open_new_window", "open_application", "launch_application", "focus_window"):

@@ -773,13 +773,16 @@ class X11InputController:
     ) -> bool:
         self._ensure_open()
         sx, sy = self.cursor_position
-        count = max(1, int(steps))
-        if duration <= 0 or count == 1 or math.hypot(x - sx, y - sy) < 2:
+        dist = math.hypot(x - sx, y - sy)
+        if duration <= 0 or dist < 2:
             if self._is_cancelled(cancel_event):
                 return False
             self.move_to_raw(x, y)
             return True
-        step_delay = max(0.0, duration / count)
+        # Distance-scaled human-like duration (250-600 ms) and smooth step count
+        eff_duration = max(duration, min(0.58, max(0.24, dist / 2400.0)))
+        count = max(16, min(42, int(dist / 35) + 12))
+        step_delay = max(0.0, eff_duration / count)
         for index in range(1, count + 1):
             if self._is_cancelled(cancel_event) or self._cancelled.is_set():
                 self.release_all()
@@ -821,6 +824,7 @@ class X11InputController:
         if x is not None and y is not None:
             if not self.move_smooth(x, y, duration=move_duration, cancel_event=cancel_event):
                 raise InterruptedError("Click was cancelled before dispatch.")
+            time.sleep(0.05)
         code = self._button(button)
         for index in range(max(1, int(clicks))):
             if self._is_cancelled(cancel_event) or self._cancelled.is_set():
