@@ -905,7 +905,38 @@ class SpideyApp(QtCore.QObject):
                 on_vad_event=lambda r: self.live.handle_vad_event(r) if self.live else None,
             )
 
-            live = GeminiLiveSessionManager(
+            provider = None
+            if (self.cfg.ai_provider or "gemini").lower() != "gemini":
+                from ubuntu_sky.ai_providers import create_provider
+                from ubuntu_sky.local_voice_pipeline import LocalVoicePipelineManager
+
+                provider = create_provider(self.cfg)
+                if provider is not None and (self.cfg.ai_provider == "ollama" or self.cfg.resolved_provider_api_key()):
+                    live = LocalVoicePipelineManager(
+                        self.cfg,
+                        provider,
+                        executor,
+                        screen_cap,
+                        mic,
+                        speaker,
+                        coordinator=self.coordinator,
+                        conversation_manager=self.conversation_manager,
+                        context_manager=self.context_manager,
+                        task_manager=self.task_manager,
+                        backend_name=self.display_info.kind.value,
+                        on_status=lambda st, msg: self.bridge.status_changed.emit(st, msg),
+                        on_transcript=lambda r, t: self.bridge.transcript_received.emit(r, t),
+                        on_mic_level=lambda l: self.bridge.mic_level_changed.emit(l),
+                        on_spk_level=lambda l: self.bridge.spk_level_changed.emit(l),
+                        on_speech_state=lambda s: self.bridge.speech_state_changed.emit(s),
+                        on_error=self._on_live_error,
+                    )
+                else:
+                    self.log.warning("Provider %s missing credentials; falling back to Gemini Live.", self.cfg.ai_provider)
+                    provider = None
+
+            if provider is None:
+                live = GeminiLiveSessionManager(
                 self.cfg,
                 executor,
                 screen_cap,

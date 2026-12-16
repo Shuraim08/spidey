@@ -300,10 +300,40 @@ class SettingsDialog(QtWidgets.QDialog):
         w = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(w)
 
+        self.provider_combo = QtWidgets.QComboBox()
+        self.provider_combo.addItems(["gemini", "nvidia_nim", "openai_compatible", "ollama"])
+        self.provider_combo.setCurrentText(self.cfg.ai_provider if self.cfg.ai_provider in ("gemini", "nvidia_nim", "openai_compatible", "ollama") else "gemini")
+        form.addRow("Active AI Provider:", self.provider_combo)
+
         self.api_key_edit = QtWidgets.QLineEdit(self.cfg.resolved_api_key())
         self.api_key_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
         self.api_key_edit.setPlaceholderText("Stored in GNOME Keyring / GEMINI_API_KEY")
         form.addRow("Gemini API Key:", self.api_key_edit)
+
+        self.nvidia_key_edit = QtWidgets.QLineEdit(self.cfg.resolved_provider_api_key("nvidia_nim"))
+        self.nvidia_key_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.nvidia_key_edit.setPlaceholderText("Stored in GNOME Keyring / NVIDIA_API_KEY")
+        form.addRow("NVIDIA NIM Key:", self.nvidia_key_edit)
+
+        self.nvidia_model_combo = QtWidgets.QComboBox()
+        self.nvidia_model_combo.setEditable(True)
+        self.nvidia_model_combo.addItems([
+            "stepfun-ai/step-3.7-flash",
+            "meta/llama-3.3-70b-instruct",
+            "nvidia/llama-3.1-nemotron-70b-instruct",
+            "meta/llama-3.2-90b-vision-instruct",
+            "qwen/qwen2.5-vl-72b-instruct",
+        ])
+        self.nvidia_model_combo.setCurrentText(self.cfg.nvidia_model)
+        form.addRow("NVIDIA NIM Model:", self.nvidia_model_combo)
+
+        self.chk_ondemand_vision = QtWidgets.QCheckBox("Send screenshots only when visual understanding is needed")
+        self.chk_ondemand_vision.setChecked(self.cfg.send_screenshots_on_demand_only)
+        form.addRow("", self.chk_ondemand_vision)
+
+        self.chk_local_voice_pipe = QtWidgets.QCheckBox("Experimental local STT -> LLM -> TTS for non-Gemini providers")
+        self.chk_local_voice_pipe.setChecked(self.cfg.experimental_local_voice_pipeline)
+        form.addRow("", self.chk_local_voice_pipe)
 
         m_row = QtWidgets.QHBoxLayout()
         self.model_combo = QtWidgets.QComboBox()
@@ -734,7 +764,12 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cfg.sfx_enabled = self.chk_sfx.isChecked()
         self.cfg.sfx_volume = self.sfx_vol_slider.value() / 100.0
 
+        self.cfg.ai_provider = self.provider_combo.currentText()
         self.cfg.gemini_api_key = self.api_key_edit.text().strip()
+        self.cfg.nvidia_api_key = self.nvidia_key_edit.text().strip()
+        self.cfg.nvidia_model = self.nvidia_model_combo.currentText().strip() or "stepfun-ai/step-3.7-flash"
+        self.cfg.send_screenshots_on_demand_only = self.chk_ondemand_vision.isChecked()
+        self.cfg.experimental_local_voice_pipeline = self.chk_local_voice_pipe.isChecked()
         self.cfg.local_only_mode = self.chk_local_only.isChecked()
         self.cfg.model = self.model_combo.currentText().strip() or SUPPORTED_LIVE_MODELS[0]
         self.cfg.thinking_level = self.thinking_combo.currentText()

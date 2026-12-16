@@ -51,27 +51,30 @@ DEFAULT_VOICE_NAME = "Puck"
 
 KEYRING_SERVICE = "spidey-ubuntu-assistant"
 KEYRING_USERNAME = "gemini_api_key"
+NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DEFAULT_NVIDIA_MODEL = "stepfun-ai/step-3.7-flash"
+SUPPORTED_AI_PROVIDERS = ("gemini", "nvidia_nim", "openai_compatible", "ollama")
 
 
-def _keyring_get() -> str:
+def _keyring_get_named(username: str) -> str:
     try:
         import keyring
 
-        val = keyring.get_password(KEYRING_SERVICE, KEYRING_USERNAME)
+        val = keyring.get_password(KEYRING_SERVICE, username)
         return val.strip() if val else ""
     except Exception:
         return ""
 
 
-def _keyring_set(secret: str) -> bool:
+def _keyring_set_named(username: str, secret: str) -> bool:
     try:
         import keyring
 
         if secret:
-            keyring.set_password(KEYRING_SERVICE, KEYRING_USERNAME, secret)
+            keyring.set_password(KEYRING_SERVICE, username, secret)
         else:
             try:
-                keyring.delete_password(KEYRING_SERVICE, KEYRING_USERNAME)
+                keyring.delete_password(KEYRING_SERVICE, username)
             except Exception:
                 pass
         return True
@@ -79,11 +82,29 @@ def _keyring_set(secret: str) -> bool:
         return False
 
 
+def _keyring_get() -> str:
+    return _keyring_get_named(KEYRING_USERNAME)
+
+
+def _keyring_set(secret: str) -> bool:
+    return _keyring_set_named(KEYRING_USERNAME, secret)
+
+
 @dataclass
 class SkyConfig:
     # Core API & Intelligence
+    ai_provider: str = "gemini"  # gemini | nvidia_nim | openai_compatible | ollama
     gemini_api_key: str = ""
+    nvidia_api_key: str = ""
+    openai_api_key: str = ""
     model: str = DEFAULT_LIVE_MODEL
+    nvidia_model: str = DEFAULT_NVIDIA_MODEL
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-4o-mini"
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_model: str = "llama3.2:latest"
+    send_screenshots_on_demand_only: bool = True
+    experimental_local_voice_pipeline: bool = False
     voice_name: str = DEFAULT_VOICE_NAME
     thinking_level: str = "minimal"  # minimal | low | medium | high
     proactive_video: bool = False
@@ -166,20 +187,30 @@ class SkyConfig:
             except Exception:
                 pass
 
-        # Migrate plaintext key in config.json to GNOME Keyring when available
-        if cfg.gemini_api_key and _keyring_set(cfg.gemini_api_key):
-            pass
+        # Migrate plaintext keys in config.json to GNOME Keyring when available
+        if cfg.gemini_api_key:
+            _keyring_set(cfg.gemini_api_key)
+        if cfg.nvidia_api_key:
+            _keyring_set_named("nvidia_api_key", cfg.nvidia_api_key)
+        if cfg.openai_api_key:
+            _keyring_set_named("openai_api_key", cfg.openai_api_key)
 
         env_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         if env_key and not cfg.gemini_api_key:
             cfg.gemini_api_key = env_key
+        env_nv = os.environ.get("NVIDIA_API_KEY") or ""
+        if env_nv and not cfg.nvidia_api_key:
+            cfg.nvidia_api_key = env_nv
+        env_oa = os.environ.get("OPENAI_API_KEY") or ""
+        if env_oa and not cfg.openai_api_key:
+            cfg.openai_api_key = env_oa
         env_model = os.environ.get("UBUNTU_SKY_MODEL") or os.environ.get("SPIDEY_MODEL")
         if env_model:
             cfg.model = env_model
         return cfg
 
     def save(self) -> bool:
-        """Persists non-secret config to XDG config JSON and stores API key strictly in GNOME Keyring."""
+        """Persists non-secret config to XDG config JSON and stores API keys strictly in GNOME Keyring."""
         cfg_dir = get_config_dir()
         cfg_path = get_config_path()
         cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -190,9 +221,15 @@ class SkyConfig:
         data = asdict(self)
         # Never serialize API keys to plaintext JSON on disk even if keyring fails
         data["gemini_api_key"] = ""
+        data["nvidia_api_key"] = ""
+        data["openai_api_key"] = ""
         keyring_ok = True
         if self.gemini_api_key:
-            keyring_ok = _keyring_set(self.gemini_api_key)
+            keyring_ok = _keyring_set(self.gemini_api_key) and keyring_ok
+        if self.nvidia_api_key:
+            keyring_ok = _keyring_set_named("nvidia_api_key", self.nvidia_api_key) and keyring_ok
+        if self.openai_api_key:
+            keyring_ok = _keyring_set_named("openai_api_key", self.openai_api_key) and keyring_ok
         cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         try:
             os.chmod(cfg_path, 0o600)
@@ -210,3 +247,19 @@ class SkyConfig:
             os.environ.get("GEMINI_API_KEY", "").strip()
             or os.environ.get("GOOGLE_API_KEY", "").strip()
         )
+
+    def resolved_provider_api_key(self, provider: Optional[str] = None) -> str:
+        prov = (provider or self.ai_provider or "gemini").strip().lower()
+        if prov == "gemini":
+            return self.resolved_api_key()
+        if prov == "nvidia_nim":
+            if self.nvidia_api_key.strip():
+                return self.nvidia_api_key.strip()
+            return _keyring_get_named("nvidia_api_key") or os.environ.get("NVIDIA_API_KEY", "").strip()
+        if prov == "openai_compatible":
+            if self.openai_api_key.strip():
+                return self.openai_api_key.strip()
+            return _keyring_get_named("openai_api_key") or os.environ.get("OPENAI_API_KEY", "").strip()
+        if prov == "ollama":
+            return "ollama"
+        return ""
