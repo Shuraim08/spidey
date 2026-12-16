@@ -66,4 +66,4 @@ The complete nested G01–G05/P01 PoC could not be run to completion because its
 
 ## Final local checkpoint
 
-The source-preservation checkpoint is `9fb1544`. The continuation report/checkpoint commit is recorded after this report is committed.
+The source-preservation checkpoint is `9fb1544`. The continuation implementation and report checkpoint is `d17e1cf` (`Checkpoint: SPIDEY Phase 3 continuation and verification`). The final follow-up commit records this reference in the report; it does not change application or test behavior.

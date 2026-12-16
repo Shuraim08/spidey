@@ -58,4 +58,4 @@ The complete G01–G05/P01 nested PoC was not run to completion. The original fi
 - Run all local tests with `.venv/bin/pytest -q`.
 - Run only G02 safely in an isolated nested compositor with `.venv/bin/python -u poc/09_gnome46_integration.py --only G02`.
 - The G02 command uses temporary directories and terminates its spawned compositor/app processes. It does not restart or log out the active desktop.
-- The source-preservation checkpoint is `9fb1544`. The final continuation checkpoint is recorded in `PHASE3_REPORT.md` after the report is committed.
+- The source-preservation checkpoint is `9fb1544`; the continuation implementation/report checkpoint is `d17e1cf` (`Checkpoint: SPIDEY Phase 3 continuation and verification`), also recorded in `PHASE3_REPORT.md`.
