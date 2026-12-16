@@ -20,6 +20,7 @@ from ubuntu_sky.input_ei import EVDEV_KEYS, US_CHAR_MAP
 from ubuntu_sky.ui import FloatingSkyWindow, SkyUiBridge
 from ubuntu_sky.gemini_live import SPIDEY_SYSTEM_PROMPT
 from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
+from ubuntu_sky.wake_word import LocalWakeWordDetector
 
 
 def test_default_config_uses_free_tier_gemini_4_live(tmp_path, monkeypatch):
@@ -82,6 +83,10 @@ def test_system_prompt_restores_general_desktop_control():
     assert "Do not tell the user" in SPIDEY_SYSTEM_PROMPT
     assert "open_application" in SPIDEY_SYSTEM_PROMPT
     assert "open_url" in SPIDEY_SYSTEM_PROMPT
+    assert "Accessibility metadata is not required" in SPIDEY_SYSTEM_PROMPT
+    assert "first focus the existing Chrome window through GNOME" in SPIDEY_SYSTEM_PROMPT
+    assert "Ctrl+Shift+A only opens tab search; it does not switch tabs" in SPIDEY_SYSTEM_PROMPT
+    assert "Low-level input results marked `dispatched`" in SPIDEY_SYSTEM_PROMPT
 
 
 def test_antigravity_is_in_allowlisted_launch_entries():
@@ -92,6 +97,50 @@ def test_antigravity_is_in_allowlisted_launch_entries():
     )
 
 
+def test_wake_word_reset_waits_for_inflight_decoder_call():
+    started = threading.Event()
+    release = threading.Event()
+    disabled = threading.Event()
+
+    class FakeRecognizer:
+        in_accept = False
+        reset_during_accept = False
+
+        def AcceptWaveform(self, _pcm):
+            self.in_accept = True
+            started.set()
+            assert release.wait(1)
+            self.in_accept = False
+            return False
+
+        def PartialResult(self):
+            return "{}"
+
+        def Reset(self):
+            self.reset_during_accept |= self.in_accept
+
+    detector = LocalWakeWordDetector()
+    detector._recognizer = FakeRecognizer()
+    detector._available = True
+    detector.set_enabled(True)
+    worker = threading.Thread(target=lambda: detector.process_pcm(b"\x00\x00"))
+    worker.start()
+    assert started.wait(1)
+
+    resetter = threading.Thread(target=lambda: (detector.set_enabled(False), disabled.set()))
+    resetter.start()
+    assert not disabled.wait(0.05)
+    release.set()
+    worker.join(timeout=1)
+    resetter.join(timeout=1)
+
+    assert not worker.is_alive()
+    assert not resetter.is_alive()
+    assert disabled.is_set()
+    assert not detector._recognizer.reset_during_accept
+    assert detector.process_pcm(b"\x00\x00") is False
+
+
 def test_coordinate_normalization_and_clamping():
     ctrl = MagicMock()
     ctrl.logical_bounds = (0, 0, 2304, 1440)
@@ -99,7 +148,7 @@ def test_coordinate_normalization_and_clamping():
 
     ex = DesktopActionExecutor(ctrl, None, allow_desktop_control=True)
     res = ex.execute("move_mouse", {"x": 500, "y": 250})
-    assert res["status"] == "ok"
+    assert res["status"] == "dispatched"
     ctrl.move_smooth.assert_called_once()
     lx, ly = ctrl.move_smooth.call_args[0][:2]
     assert abs(lx - 1152.0) < 0.1
@@ -107,10 +156,25 @@ def test_coordinate_normalization_and_clamping():
 
     # Out-of-range coordinates clamp safely to [0, 1000]
     res2 = ex.execute("move_mouse", {"x": 1500, "y": -50})
-    assert res2["status"] == "ok"
+    assert res2["status"] == "dispatched"
     lx2, ly2 = ctrl.move_smooth.call_args[0][:2]
     assert abs(lx2 - 2304.0) < 0.1
     assert abs(ly2 - 0.0) < 0.1
+
+
+def test_shortcut_reports_dispatch_not_verified_outcome():
+    ctrl = MagicMock()
+    ctrl.logical_bounds = (0, 0, 2304, 1440)
+    actions = []
+    ex = DesktopActionExecutor(ctrl, None, on_action=lambda *event: actions.append(event))
+
+    res = ex.execute("press_shortcut", {"keys": ["ctrl", "shift", "a"]})
+
+    assert res["status"] == "dispatched"
+    assert "not verified" in res["message"]
+    assert actions[-1][0] == "shortcut"
+    assert actions[-1][-1] == "dispatched"
+    ctrl.hotkey.assert_called_once_with(["ctrl", "shift", "a"])
 
 
 def test_consequential_confirmation_gate_blocks_when_denied():

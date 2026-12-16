@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -66,6 +67,7 @@ class LocalWakeWordDetector:
         self._recognizer = None
         self._enabled = False
         self._available = False
+        self._recognizer_lock = threading.Lock()
 
     @property
     def is_available(self) -> bool:
@@ -91,39 +93,44 @@ class LocalWakeWordDetector:
             return False
 
     def set_enabled(self, enabled: bool) -> None:
-        self._enabled = bool(enabled)
-        if not enabled and self._recognizer is not None:
-            try:
-                self._recognizer.Reset()
-            except Exception:
-                pass
+        with self._recognizer_lock:
+            self._enabled = bool(enabled)
+            if not enabled and self._recognizer is not None:
+                try:
+                    self._recognizer.Reset()
+                except Exception:
+                    pass
 
     def set_sensitivity(self, sensitivity: float) -> None:
-        self.sensitivity = max(0.1, min(1.0, float(sensitivity)))
+        with self._recognizer_lock:
+            self.sensitivity = max(0.1, min(1.0, float(sensitivity)))
 
     def process_pcm(self, pcm_16k: bytes) -> bool:
         """Processes 16 kHz mono S16LE PCM while dormant; returns True if 'Spidey' detected."""
-        if not self._enabled or not self._available or self._recognizer is None or not pcm_16k:
+        if not pcm_16k:
             return False
 
         detected = False
-        try:
-            if self._recognizer.AcceptWaveform(pcm_16k):
-                res = json.loads(self._recognizer.Result() or "{}")
-                text = (res.get("text") or "").lower()
-                if "spidey" in text:
-                    words = res.get("result") or []
-                    conf = max((float(w.get("conf", 0.8)) for w in words if "spidey" in w.get("word", "")), default=0.75)
-                    min_conf = max(0.30, 0.88 - self.sensitivity * 0.55)
-                    if conf >= min_conf:
+        with self._recognizer_lock:
+            if not self._enabled or not self._available or self._recognizer is None:
+                return False
+            try:
+                if self._recognizer.AcceptWaveform(pcm_16k):
+                    res = json.loads(self._recognizer.Result() or "{}")
+                    text = (res.get("text") or "").lower()
+                    if "spidey" in text:
+                        words = res.get("result") or []
+                        conf = max((float(w.get("conf", 0.8)) for w in words if "spidey" in w.get("word", "")), default=0.75)
+                        min_conf = max(0.30, 0.88 - self.sensitivity * 0.55)
+                        if conf >= min_conf:
+                            detected = True
+                else:
+                    partial = json.loads(self._recognizer.PartialResult() or "{}").get("partial", "").lower()
+                    if "spidey" in partial and self.sensitivity >= 0.45:
                         detected = True
-            else:
-                partial = json.loads(self._recognizer.PartialResult() or "{}").get("partial", "").lower()
-                if "spidey" in partial and self.sensitivity >= 0.45:
-                    detected = True
-                    self._recognizer.Reset()
-        except Exception:
-            return False
+                        self._recognizer.Reset()
+            except Exception:
+                return False
 
         if detected and self.on_wake is not None:
             self.on_wake()

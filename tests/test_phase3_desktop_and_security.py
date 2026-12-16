@@ -30,7 +30,7 @@ from ubuntu_sky.desktop_state import DesktopSnapshot, DesktopStateCache, resolve
 from ubuntu_sky.desktop_tools import DesktopActionExecutor, build_tool_declarations
 from ubuntu_sky.gemini_live import GeminiLiveSessionManager
 from ubuntu_sky.input_ei import WaylandInputController
-from ubuntu_sky.intent_router import derive_action_scope
+from ubuntu_sky.intent_router import IntentRouter, derive_action_scope
 from ubuntu_sky.memory_db import MemoryStore
 from ubuntu_sky.security import (
     ActionScopeKind,
@@ -311,7 +311,7 @@ def test_u04_stop_preempts_queued_executing_confirm_delayed_and_audio_100x(tmp_p
         # 3) Fresh token in the explicit new turn works ONCE cleanly
         fresh_tok = ex.coordinator.make_token(turn_id=ex.coordinator.current_turn_id)
         ok_res = ex.execute("press_key", {"key": "tab"}, token=fresh_tok)
-        assert ok_res["status"] == "ok"
+        assert ok_res["status"] == "dispatched"
         assert ctrl.press_key.call_count == i + 1
         ex.mutation_queue.close()
 
@@ -476,7 +476,43 @@ def test_u06_multilingual_turn_table_unicode_matras_and_speculative_repairs():
     assert scope.kind == ActionScopeKind.BROWSER_TAB_ONLY
     assert scope.target_site == "chatgpt.com"
     assert scope.allows("open_url", {"url": "https://chatgpt.com"})[0] is False
+    assert scope.allows("open_browser_tab", {"url": "https://chatgpt.com"})[0] is False
     assert scope.allows("switch_to_tab", {"site": "chatgpt.com"})[0] is True
+    assert scope.allows("press_shortcut", {"keys": ["ctrl", "shift", "a"]})[0] is True
+    assert scope.allows("press_shortcut", {"keys": ["ctrl", "t"]})[0] is False
+    assert scope.allows("type_text", {"text": "ChatGPT"})[0] is True
+    assert scope.allows("type_text", {"text": "ChatGPT", "press_enter": True})[0] is False
+    assert scope.allows("type_text", {"text": "unrelated search"})[0] is False
+    assert scope.allows("click_at", {"x": 500, "y": 20})[0] is True
+    assert scope.allows("open_new_window", {"app": "chrome"})[0] is False
+
+    # A missing Chrome bridge must fall through to Gemini rather than produce a terminal refusal.
+    bridge = _fake_bridge(_make_snapshot())
+    coordinator = GenerationCoordinator()
+    router = IntentRouter(bridge, coordinator, allow_desktop_control=True, allow_browser_bridge=True)
+    router.switch_to_application = MagicMock(return_value={"status": "verified"})
+    tab_token = coordinator.make_token(turn_id=scope.turn_id)
+    assert router.try_handle_locally(repaired, scope, tab_token) is None
+    router.switch_to_application.assert_called_once_with(
+        app_query="chrome",
+        workspace_number=None,
+        turn_id=scope.turn_id,
+        token=tab_token,
+    )
+
+    missing_router = IntentRouter(bridge, coordinator, allow_desktop_control=True, allow_browser_bridge=False)
+    missing_router.switch_to_application = MagicMock(return_value={"status": "not_found"})
+    no_window = missing_router.try_handle_locally(repaired, scope, tab_token)
+    assert no_window is not None
+    assert no_window.result["status"] == "not_found"
+    assert "won't open a duplicate" in no_window.reply_text
+    missing_router.switch_to_application.assert_called_once()
+
+    guarded_switch = derive_action_scope(
+        "Switch to the existing Chrome window on workspace 2. Do not open a new window."
+    )
+    assert guarded_switch.kind == ActionScopeKind.SWITCH_ONLY
+    assert guarded_switch.workspace_number == 2
 
     # Chunked/revised HypothesisBuffer stitching
     tmgr.reset_utterance()

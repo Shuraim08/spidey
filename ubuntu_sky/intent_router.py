@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ _CHROME_SITE_MAP = {
     "claude": "claude.ai",
     "gemini": "gemini.google.com",
 }
+log = logging.getLogger("spidey.router")
 
 
 def _strip_wake_word(text: str) -> str:
@@ -108,7 +110,13 @@ def derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
     if re.search(r"\b(?:previous\s+window|go back|return to previous)\b", effective) and not app and not site_host:
         return ActionScope(kind=ActionScopeKind.SWITCH_ONLY, trusted_text=clean, turn_id=turn_id)
 
-    if re.search(r"\b(?:open\s+a\s+new|new)\s+.*\bwindow\b", effective):
+    explicit_new_window = re.search(r"\b(?:open\s+a\s+new|new)\s+.*\bwindow\b", effective)
+    negated_new_window = re.search(
+        r"\b(?:do not|don't|never|without|should not|shouldn't|must not|mustn't)\s+"
+        r"(?:open|create|launch|opening|creating)\s+(?:a\s+)?new\s+(?:window|tab)\b",
+        effective,
+    )
+    if explicit_new_window and not negated_new_window:
         return ActionScope(kind=ActionScopeKind.OPEN_NEW_WINDOW, trusted_text=clean, target_app=app, workspace_number=ws_num, turn_id=turn_id)
 
     # Browser tab switching: e.g. "switch back to ChatGPT", "go to the ChatGPT tab"
@@ -289,21 +297,34 @@ class IntentRouter:
             return LocalRouteOutcome(True, f"{scope.target_app.title()} has a blocking modal dialog open.", res)
         return LocalRouteOutcome(True, res.get("message") or f"Couldn't switch to {scope.target_app} ({st}).", res)
 
-    def _local_switch_tab(self, scope: ActionScope, token: CancelToken) -> LocalRouteOutcome:
+    def _local_switch_tab(self, scope: ActionScope, token: CancelToken) -> Optional[LocalRouteOutcome]:
         if not self.allow_desktop_control:
             return LocalRouteOutcome(True, "Desktop control is currently turned off.", {"status": "denied"})
         if not self.allow_browser_bridge or not self.bridge.browser_connected:
-            # Explicit honest fallback: can switch Chrome window, cannot inspect hidden tabs
-            win_res = self.switch_to_application(
-                app_query=scope.target_app or "chrome",
-                workspace_number=scope.workspace_number,
-                turn_id=scope.turn_id,
-                token=token,
-            )
-            msg = "I can switch to Chrome, but I can't check its hidden tabs without the Chrome tab bridge."
-            if win_res.get("status") not in ("verified", "already_active"):
-                msg = "I can't check Chrome's hidden tabs without the Chrome tab bridge, and no Chrome window was found."
-            return LocalRouteOutcome(True, msg, {"status": "unavailable" if win_res.get("status") != "verified" else "verified", "windowResult": win_res})
+            if self.bridge.desktop_connected:
+                win_res = self.switch_to_application(
+                    app_query=scope.target_app or "chrome",
+                    workspace_number=scope.workspace_number,
+                    turn_id=scope.turn_id,
+                    token=token,
+                )
+                status = win_res.get("status")
+                if status in ("not_found", "no_window"):
+                    return LocalRouteOutcome(
+                        True,
+                        "I couldn't find an existing Chrome window, so I won't open a duplicate.",
+                        win_res,
+                    )
+                if status == "ambiguous":
+                    options = [item["label"] for item in win_res.get("options", [])[:4]]
+                    return LocalRouteOutcome(
+                        True,
+                        "Which existing Chrome window should I use? " + ", ".join(options) + ".",
+                        win_res,
+                    )
+                if status not in ("verified", "already_active"):
+                    log.warning("Could not focus Chrome before visual tab fallback: %s", win_res)
+            return None
 
         res = self.switch_to_tab_by_query(
             site=scope.target_site,

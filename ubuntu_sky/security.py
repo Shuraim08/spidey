@@ -647,6 +647,34 @@ class ActionScope:
         if self.kind == ActionScopeKind.BROWSER_TAB_ONLY:
             if tool_name in SWITCH_TOOLS or tool_name == "switch_to_tab":
                 return True, "ok"
+            if tool_name in ("get_screen_info", "wait_seconds", "move_mouse", "click_at", "scroll_at"):
+                return True, "ok"
+            if tool_name == "press_shortcut":
+                keys = tuple(str(key).strip().lower() for key in args.get("keys", []))
+                safe_tab_shortcuts = {
+                    ("ctrl", "shift", "a"),
+                    ("ctrl", "tab"),
+                    ("ctrl", "shift", "tab"),
+                    ("alt", "tab"),
+                    ("alt", "shift", "tab"),
+                }
+                safe_tab_shortcuts.update(("ctrl", str(number)) for number in range(1, 10))
+                return (keys in safe_tab_shortcuts, "ok" if keys in safe_tab_shortcuts else "Tab-switch scope permits only tab-navigation shortcuts.")
+            if tool_name == "press_key":
+                key = str(args.get("key", "")).strip().lower()
+                allowed_keys = {"enter", "esc", "escape", "up", "down", "left", "right", "tab"}
+                return (key in allowed_keys, "ok" if key in allowed_keys else "Tab-switch scope permits only tab-search navigation keys.")
+            if tool_name == "type_text":
+                text = str(args.get("text", "")).strip().lower()
+                if args.get("press_enter") or not text or len(text) > 120:
+                    return False, "Tab-switch scope permits only a short tab-search query without submission."
+                allowed_terms = set(re.findall(r"[a-z0-9]+", self.trusted_text.lower()))
+                allowed_terms.update(re.findall(r"[a-z0-9]+", self.target_site.lower()))
+                allowed_terms.update(re.findall(r"[a-z0-9]+", self.target_app.lower()))
+                typed_terms = set(re.findall(r"[a-z0-9]+", text))
+                if typed_terms and typed_terms.issubset(allowed_terms):
+                    return True, "ok"
+                return False, "Tab-search text must be derived from the user's requested target."
             return False, f"Browser tab switch scope forbids {tool_name!r} (cannot open URL or duplicate Chrome window)."
 
         if self.kind == ActionScopeKind.WORKSPACE_NAV:

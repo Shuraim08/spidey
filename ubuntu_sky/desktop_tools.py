@@ -204,7 +204,7 @@ class DesktopActionExecutor:
                 )
             except Exception as exc:
                 log.debug("Failed to record task lifecycle: %s", exc)
-        if self.on_action is not None and status in ("verified", "failed", "interrupted", "outcome_unknown", "denied"):
+        if self.on_action is not None and status in ("verified", "dispatched", "failed", "interrupted", "outcome_unknown", "denied"):
             try:
                 self.on_action(kind, summary, nx, ny, status)
             except TypeError:
@@ -702,9 +702,13 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move", summary=f"Move pointer to ({x:.0f}, {y:.0f})", status="attempted", nx=x, ny=y)
                 ok = ctrl.move_smooth(lx, ly, duration=sp["move_dur"], cancel_event=tok)
                 self._step_cursor = (lx, ly)
-                status = "verified" if ok else "interrupted"
+                status = "dispatched" if ok else "interrupted"
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move", summary=f"Move pointer to ({x:.0f}, {y:.0f})", status=status, nx=x, ny=y, result={"logical": [lx, ly]})
-                return {"status": "ok" if ok else "interrupted", "logical": [lx, ly]}
+                return {
+                    "status": "dispatched" if ok else "interrupted",
+                    "logical": [lx, ly],
+                    "message": "Pointer movement was dispatched; target state is not verified." if ok else "Pointer movement was interrupted.",
+                }
 
             if name == "click_at":
                 x, y = float(args["x"]), float(args["y"])
@@ -745,8 +749,14 @@ class DesktopActionExecutor:
                 ctrl.click(lx, ly, button=button, clicks=clicks, move_duration=sp["click_dur"], cancel_event=tok)
                 self._step_cursor = (lx, ly)
                 self._push_fresh_frame()
-                res = {"status": "ok", "clicked": [lx, ly], "button": button, "clicks": clicks}
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="click", summary=summary, status="verified", result=res, nx=x, ny=y)
+                res = {
+                    "status": "dispatched",
+                    "clicked": [lx, ly],
+                    "button": button,
+                    "clicks": clicks,
+                    "message": "Click was dispatched; target state is not verified.",
+                }
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="click", summary=summary, status="dispatched", result=res, nx=x, ny=y)
                 return res
 
             if name == "drag_mouse":
@@ -761,8 +771,9 @@ class DesktopActionExecutor:
                 ctrl.drag(lsx, lsy, lex, ley, button=button, cancel_event=tok)
                 self._step_cursor = (lex, ley)
                 self._push_fresh_frame()
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="drag", summary=summary, status="verified", nx=ex, ny=ey)
-                return {"status": "ok"}
+                res = {"status": "dispatched", "message": "Drag was dispatched; target state is not verified."}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="drag", summary=summary, status="dispatched", result=res, nx=ex, ny=ey)
+                return res
 
             if name == "scroll_at":
                 x, y = float(args["x"]), float(args["y"])
@@ -775,8 +786,9 @@ class DesktopActionExecutor:
                 ctrl.scroll(dx=dx, dy=dy, x=lx, y=ly, cancel_event=tok)
                 self._step_cursor = (lx, ly)
                 self._push_fresh_frame()
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="scroll", summary=summary, status="verified", nx=x, ny=y)
-                return {"status": "ok"}
+                res = {"status": "dispatched", "message": "Scroll was dispatched; resulting page state is not verified."}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="scroll", summary=summary, status="dispatched", result=res, nx=x, ny=y)
+                return res
 
             if name == "type_text":
                 text = str(args["text"])
@@ -817,8 +829,12 @@ class DesktopActionExecutor:
                 if press_enter and not tok.is_cancelled() and not self.cancel_event.is_set():
                     ctrl.press_key("enter")
                 self._push_fresh_frame()
-                res = {"status": "ok", "characters_typed": typed}
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="type", summary=f"Type: {preview}", status="verified", result=res)
+                res = {
+                    "status": "dispatched",
+                    "characters_typed": typed,
+                    "message": "Text input was dispatched; target contents are not verified.",
+                }
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="type", summary=f"Type: {preview}", status="dispatched", result=res)
                 return res
 
             if name == "press_key":
@@ -827,8 +843,8 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="attempted")
                 ctrl.press_key(key)
                 self._push_fresh_frame()
-                res = {"status": "ok", "key": key}
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="verified", result=res)
+                res = {"status": "dispatched", "key": key, "message": "Key press was dispatched; target state is not verified."}
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="dispatched", result=res)
                 return res
 
             if name == "press_shortcut":
@@ -869,8 +885,12 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="shortcut", summary=f"Shortcut: {' + '.join(keys)}", status="attempted")
                 ctrl.hotkey(keys)
                 self._push_fresh_frame()
-                res = {"status": "ok", "keys": keys}
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="shortcut", summary=f"Shortcut: {' + '.join(keys)}", status="verified", result=res)
+                res = {
+                    "status": "dispatched",
+                    "keys": keys,
+                    "message": "Keyboard shortcut was dispatched; resulting UI state is not verified.",
+                }
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="shortcut", summary=f"Shortcut: {' + '.join(keys)}", status="dispatched", result=res)
                 return res
 
             if name == "open_url":
