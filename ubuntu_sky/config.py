@@ -52,7 +52,7 @@ DEFAULT_VOICE_NAME = "Puck"
 KEYRING_SERVICE = "spidey-ubuntu-assistant"
 KEYRING_USERNAME = "gemini_api_key"
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_NVIDIA_MODEL = "stepfun-ai/step-3.7-flash"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 SUPPORTED_AI_PROVIDERS = ("gemini", "nvidia_nim", "openai_compatible", "ollama")
 
 

@@ -16,6 +16,7 @@ from ubuntu_sky.ai_providers import (
     ProviderUsage,
     gemini_tools_to_openai_tools,
     needs_visual_context,
+    strip_internal_reasoning,
 )
 from ubuntu_sky.audio_dsp import VadFrameResult
 from ubuntu_sky.config import SkyConfig
@@ -361,8 +362,11 @@ class LocalVoicePipelineManager:
             self.on_status("thinking", f"Thinking ({self.provider.name})...")
 
         messages = self._build_messages(text)
+        complex_task = len(text.split()) >= 14 or any(
+            kw in text.lower() for kw in ("and then", "after that", "multi-step", "copy", "paste", "transfer", "compare", "plan")
+        )
         final_text = ""
-        for _ in range(4):
+        for _ in range(6):
             if self._cancel_turn.is_set() or self._stop_event.is_set():
                 break
             res = self.provider.stream_chat(
@@ -370,6 +374,11 @@ class LocalVoicePipelineManager:
                 tools=self._tools_openai if caps.tool_calling else None,
                 image_jpeg=image_jpeg,
                 cancel_event=self._cancel_turn,
+                temperature=0.2,
+                top_p=0.95,
+                max_tokens=2048,
+                parallel_tool_calls=False,
+                enable_thinking=complex_task,
             )
             image_jpeg = None  # Attach screenshot only on first round unless needed
             self.last_usage = res.usage
@@ -381,11 +390,12 @@ class LocalVoicePipelineManager:
                 return
 
             if res.text:
-                final_text = res.text
+                final_text = strip_internal_reasoning(res.text)
             if not res.tool_calls:
                 break
 
-            assistant_msg: Dict[str, Any] = {"role": "assistant", "content": res.text or ""}
+            # Execute sequentially and verify each desktop action before returning result to next round
+            assistant_msg: Dict[str, Any] = {"role": "assistant", "content": final_text or ""}
             assistant_msg["tool_calls"] = [
                 {
                     "id": tc.id,
@@ -396,8 +406,12 @@ class LocalVoicePipelineManager:
             ]
             messages.append(assistant_msg)
             for tc in res.tool_calls:
+                if self._cancel_turn.is_set() or self._stop_event.is_set():
+                    break
                 t_tok = self.coordinator.make_token(turn_id=turn_id)
                 tool_out = self.executor.execute(tc.name, tc.arguments, token=t_tok, scope=scope)
+                if tool_out.get("status") == "dispatched":
+                    time.sleep(0.15)
                 messages.append(
                     {
                         "role": "tool",

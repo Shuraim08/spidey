@@ -318,6 +318,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.nvidia_model_combo = QtWidgets.QComboBox()
         self.nvidia_model_combo.setEditable(True)
         self.nvidia_model_combo.addItems([
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "stepfun-ai/step-3.7-flash",
             "meta/llama-3.3-70b-instruct",
             "nvidia/llama-3.1-nemotron-70b-instruct",
@@ -767,7 +768,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cfg.ai_provider = self.provider_combo.currentText()
         self.cfg.gemini_api_key = self.api_key_edit.text().strip()
         self.cfg.nvidia_api_key = self.nvidia_key_edit.text().strip()
-        self.cfg.nvidia_model = self.nvidia_model_combo.currentText().strip() or "stepfun-ai/step-3.7-flash"
+        self.cfg.nvidia_model = self.nvidia_model_combo.currentText().strip() or "nvidia/nemotron-3.5-super-vl-120b-a12b"
         self.cfg.send_screenshots_on_demand_only = self.chk_ondemand_vision.isChecked()
         self.cfg.experimental_local_voice_pipeline = self.chk_local_voice_pipe.isChecked()
         self.cfg.local_only_mode = self.chk_local_only.isChecked()

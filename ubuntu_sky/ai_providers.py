@@ -17,6 +17,13 @@ from ubuntu_sky.desktop_tools import build_tool_declarations
 # Curated NVIDIA NIM model catalog for conversation, vision, and tool calling evaluation
 NVIDIA_NIM_CATALOG: List[Dict[str, Any]] = [
     {
+        "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "label": "Nemotron 3.5 Super VL 120B (Multimodal + Tools + Selective Thinking)",
+        "vision": True,
+        "tools": True,
+        "notes": "Primary experimental NIM provider: vision, sequential tool calling, and controllable thinking.",
+    },
+    {
         "id": "stepfun-ai/step-3.7-flash",
         "label": "Step-3.7-Flash (Fast conversation & tool evaluation)",
         "vision": False,
@@ -156,6 +163,19 @@ class ProviderTurnResult:
     error: str = ""
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def strip_internal_reasoning(text: str) -> str:
+    """Removes any leaked <think>...</think> internal reasoning tags before speaking or displaying."""
+    cleaned = _THINK_BLOCK_RE.sub("", text or "")
+    # Also strip unclosed trailing <think> if stream was truncated
+    idx = cleaned.lower().find("<think>")
+    if idx != -1:
+        cleaned = cleaned[:idx]
+    return cleaned.strip()
+
+
 class BaseAIProvider:
     name: str = "base"
 
@@ -170,14 +190,17 @@ class BaseAIProvider:
         image_jpeg: Optional[bytes] = None,
         on_delta: Optional[Callable[[str], None]] = None,
         cancel_event: Any = None,
-        temperature: float = 0.4,
-        max_tokens: int = 600,
+        temperature: float = 0.2,
+        top_p: float = 0.95,
+        max_tokens: int = 2048,
+        parallel_tool_calls: bool = False,
+        enable_thinking: bool = False,
     ) -> ProviderTurnResult:
         raise NotImplementedError
 
 
 class OpenAICompatibleProvider(BaseAIProvider):
-    """Streaming Chat Completions client (stdlib HTTP/SSE) for NVIDIA NIM, OpenAI-compatible, and Ollama."""
+    """Streaming Chat Completions client using the OpenAI-compatible Python SDK (NVIDIA NIM, OpenAI, Ollama)."""
 
     def __init__(
         self,
@@ -230,91 +253,93 @@ class OpenAICompatibleProvider(BaseAIProvider):
         image_jpeg: Optional[bytes] = None,
         on_delta: Optional[Callable[[str], None]] = None,
         cancel_event: Any = None,
-        temperature: float = 0.4,
-        max_tokens: int = 600,
+        temperature: float = 0.2,
+        top_p: float = 0.95,
+        max_tokens: int = 2048,
+        parallel_tool_calls: bool = False,
+        enable_thinking: bool = False,
     ) -> ProviderTurnResult:
+        from openai import OpenAI
+
         t0 = time.monotonic()
         prepared = self._prepare_messages(messages, image_jpeg)
-        payload: Dict[str, Any] = {
+        client = OpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key or "ollama",
+            timeout=self.timeout_sec,
+        )
+
+        kwargs: Dict[str, Any] = {
             "model": self.model,
             "messages": prepared,
             "temperature": temperature,
+            "top_p": top_p,
             "max_tokens": max_tokens,
             "stream": True,
         }
         if tools and self._tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+            kwargs["parallel_tool_calls"] = bool(parallel_tool_calls)
+        if self.name == "nvidia_nim":
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": bool(enable_thinking)}}
 
         text_parts: List[str] = []
         tc_acc: Dict[int, Dict[str, str]] = {}
         usage = ProviderUsage(screenshots_sent=1 if (image_jpeg and self._vision) else 0)
+        in_think_tag = False
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                for raw_line in resp:
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
+            try:
+                stream = client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                # Retry cleanly without NIM-specific extra_body / parallel_tool_calls if endpoint rejects them
+                if "extra_body" in kwargs or "parallel_tool_calls" in kwargs:
+                    kwargs.pop("extra_body", None)
+                    kwargs.pop("parallel_tool_calls", None)
+                    stream = client.chat.completions.create(**kwargs)
+                else:
+                    raise exc
 
-                    if isinstance(chunk.get("usage"), dict):
-                        u = chunk["usage"]
-                        usage.prompt_tokens = int(u.get("prompt_tokens", usage.prompt_tokens) or 0)
-                        usage.completion_tokens = int(u.get("completion_tokens", usage.completion_tokens) or 0)
-                        usage.total_tokens = int(u.get("total_tokens", usage.total_tokens) or 0)
+            for chunk in stream:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                u = getattr(chunk, "usage", None)
+                if u is not None:
+                    usage.prompt_tokens = int(getattr(u, "prompt_tokens", usage.prompt_tokens) or 0)
+                    usage.completion_tokens = int(getattr(u, "completion_tokens", usage.completion_tokens) or 0)
+                    usage.total_tokens = int(getattr(u, "total_tokens", usage.total_tokens) or 0)
 
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    content_piece = delta.get("content")
-                    if content_piece:
-                        text_parts.append(content_piece)
-                        if on_delta is not None:
-                            on_delta(content_piece)
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
 
-                    for tc in delta.get("tool_calls") or []:
-                        idx = int(tc.get("index", 0))
-                        entry = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                        if tc.get("id"):
-                            entry["id"] = str(tc["id"])
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            entry["name"] += str(fn["name"])
-                        if fn.get("arguments"):
-                            entry["arguments"] += str(fn["arguments"])
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:300]
-            usage.latency_ms = (time.monotonic() - t0) * 1000.0
-            return ProviderTurnResult(
-                error=f"HTTP {exc.code}: {body}",
-                usage=usage,
-                provider=self.name,
-                model=self.model,
-            )
+                # Ignore delta.reasoning_content; filter any <think>...</think> blocks from spoken/visible content
+                content_piece = getattr(delta, "content", None)
+                if content_piece:
+                    text_parts.append(content_piece)
+                    low = content_piece.lower()
+                    if "<think>" in low:
+                        in_think_tag = True
+                    if not in_think_tag and on_delta is not None:
+                        on_delta(content_piece)
+                    if "</think>" in low:
+                        in_think_tag = False
+
+                for tc in getattr(delta, "tool_calls", None) or []:
+                    idx = int(getattr(tc, "index", 0) or 0)
+                    entry = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if getattr(tc, "id", None):
+                        entry["id"] = str(tc.id)
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            entry["name"] += str(fn.name)
+                        if getattr(fn, "arguments", None):
+                            entry["arguments"] += str(fn.arguments)
         except Exception as exc:
             usage.latency_ms = (time.monotonic() - t0) * 1000.0
             return ProviderTurnResult(
@@ -345,7 +370,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 )
 
         return ProviderTurnResult(
-            text="".join(text_parts),
+            text=strip_internal_reasoning("".join(text_parts)),
             tool_calls=tool_calls,
             usage=usage,
             provider=self.name,
@@ -359,7 +384,7 @@ def create_provider(cfg: SkyConfig) -> Optional[BaseAIProvider]:
     if prov == "gemini":
         return None
     if prov == "nvidia_nim":
-        model_id = (cfg.nvidia_model or "stepfun-ai/step-3.7-flash").strip()
+        model_id = (cfg.nvidia_model or "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
         meta = next((m for m in NVIDIA_NIM_CATALOG if m["id"] == model_id), None)
         return OpenAICompatibleProvider(
             provider_name="nvidia_nim",

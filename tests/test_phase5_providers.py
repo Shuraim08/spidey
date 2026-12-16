@@ -52,11 +52,12 @@ def test_provider_factory_and_nim_catalog():
     assert create_provider(cfg) is None
 
     cfg.ai_provider = "nvidia_nim"
-    cfg.nvidia_model = "stepfun-ai/step-3.7-flash"
+    cfg.nvidia_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     p_nv = create_provider(cfg)
     assert isinstance(p_nv, OpenAICompatibleProvider)
-    assert p_nv.model == "stepfun-ai/step-3.7-flash"
+    assert p_nv.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert p_nv.capabilities().tool_calling is True
+    assert p_nv.capabilities().vision is True
 
     cfg.ai_provider = "ollama"
     p_ol = create_provider(cfg)
@@ -87,6 +88,7 @@ def test_openai_compatible_sse_streaming_tools_and_vision():
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             chunks = [
+                {"choices": [{"delta": {"content": "<think>internal reasoning</think>"}}]},
                 {"choices": [{"delta": {"content": "Checking "}}]},
                 {
                     "choices": [
@@ -136,8 +138,14 @@ def test_openai_compatible_sse_streaming_tools_and_vision():
             on_delta=deltas.append,
         )
         assert res.error == ""
-        assert res.text == "Checking "
+        assert res.text == "Checking"
+        assert "internal reasoning" not in res.text
         assert deltas == ["Checking "]
+        assert captured_payload["temperature"] == 0.2
+        assert captured_payload["top_p"] == 0.95
+        assert captured_payload["max_tokens"] == 2048
+        assert captured_payload["parallel_tool_calls"] is False
+        assert captured_payload["chat_template_kwargs"]["enable_thinking"] is False
         assert len(res.tool_calls) == 1
         assert res.tool_calls[0].name == "open_application"
         assert res.tool_calls[0].arguments == {"app": "Calculator"}
