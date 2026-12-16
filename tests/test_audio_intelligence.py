@@ -190,6 +190,9 @@ def test_gemini_manager_protects_playback_on_false_server_interrupt():
 
     assert confirmed
     speaker.flush.assert_called()
+    # Speech barge-in flushes playback without cancelling desktop tasks; emergency_stop cancels tools
+    executor.interrupt.assert_not_called()
+    mgr.emergency_stop()
     executor.interrupt.assert_called()
 
 

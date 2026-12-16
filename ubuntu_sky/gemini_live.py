@@ -343,10 +343,12 @@ class GeminiLiveSessionManager:
             self._suppress_model_audio_until = time.monotonic() + 1.2
             self.conversation_manager.diagnostics.record(
                 "client_vad_interruption",
-                f"Confirmed sustained barge-in (frame_rms={res.frame_rms:.4f}, floor={res.noise_floor_rms:.4f})",
+                f"Confirmed sustained barge-in (frame_rms={res.frame_rms:.4f}, floor={res.noise_floor_rms:.4f}); audio flushed, desktop tasks preserved",
             )
+            # Only flush speaker audio and pause task metadata on voice barge-in; never cancel active desktop execution without explicit stop
             self.speaker.flush()
-            self.executor.interrupt("voice_barge_in")
+            if self.task_manager is not None:
+                self.task_manager.pause_active_task("voice_barge_in")
             if self.context_manager is not None:
                 self.context_manager.finalize_assistant_turn(interrupted=True)
             self._emit_status("listening", "Listening")
@@ -822,7 +824,6 @@ class GeminiLiveSessionManager:
                         if (self._local_speech_active or recently_confirmed) and not self._current_turn_is_backchannel:
                             self._suppress_model_audio_until = 0.0
                             self.speaker.flush()
-                            self.executor.interrupt("server_confirmed_interruption")
                             if self.context_manager is not None:
                                 self.context_manager.finalize_assistant_turn(interrupted=True)
                             self._emit_status("listening", "Listening")

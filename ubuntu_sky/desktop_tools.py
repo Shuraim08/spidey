@@ -686,8 +686,10 @@ class DesktopActionExecutor:
                         self.input_ctrl.click(24.0, 14.0, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
                         time.sleep(0.42)
                         self.input_ctrl.type_text(app_name, char_delay=sp["char_delay"], cancel_event=tok)
-                        time.sleep(0.28)
-                        self.input_ctrl.press_key("enter")
+                        time.sleep(0.35)
+                        # Visibly move to and click the top GNOME Overview search result icon
+                        lx_res, ly_res = self._norm_to_logical(500.0, 195.0)
+                        self.input_ctrl.click(lx_res, ly_res, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
                         deadline = time.monotonic() + 3.0
                         while time.monotonic() < deadline:
                             if tok.is_cancelled() or self.cancel_event.is_set():

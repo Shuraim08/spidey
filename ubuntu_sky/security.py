@@ -278,12 +278,9 @@ class GenerationCoordinator:
             return self._cancel_gen
 
     def trigger_barge_in(self) -> int:
-        """Suppresses audio from the interrupted cancel_gen without locking out the new user turn."""
+        """Suppresses stale AI audio on voice barge-in without cancelling active desktop tasks."""
         with self._lock:
-            old_gen = self._cancel_gen
-            self._suppress_audio_through_cancel_gen = max(self._suppress_audio_through_cancel_gen, old_gen)
-            self._cancel_gen += 1
-            self._wake_blockers_locked()
+            self._suppress_audio_through_cancel_gen = max(self._suppress_audio_through_cancel_gen, self._cancel_gen)
             return self._cancel_gen
 
     def clear_stop_explicit(self) -> int:
