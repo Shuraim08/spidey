@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 from google.genai import types
 
@@ -368,7 +368,7 @@ class DesktopActionExecutor:
         tok = token or self.coordinator.make_token(turn_id=self._active_turn_id)
 
         # 1. Enforce control-off deterministically on every mutation
-        is_read_only = name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "wait_seconds")
+        is_read_only = name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "read_clipboard", "wait_seconds")
         if not is_read_only and name not in ("task_control", "manage_task") and not self.allow_desktop_control:
             return {"status": "denied", "message": "Desktop control is disabled by user consent settings.", "requestId": tok.request_id}
 
@@ -389,7 +389,7 @@ class DesktopActionExecutor:
         step_index = tok.step_index if tok.step_index is not None else (bound_task.current_step_index if bound_task else None)
 
         # Read-only queries run safely without _exec_lock
-        if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info"):
+        if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "read_clipboard"):
             return self._execute_read_only(name, args, tok)
 
         canonical_key = f"{name}:{payload_digest(args)}"
@@ -411,6 +411,25 @@ class DesktopActionExecutor:
     def _execute_read_only(self, name: str, args: Dict[str, Any], tok: CancelToken) -> Dict[str, Any]:
         if tok.is_cancelled() or self.cancel_event.is_set():
             return {"status": "interrupted", "requestId": tok.request_id}
+
+        if name == "read_clipboard":
+            proc = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if proc.returncode != 0:
+                return {
+                    "status": "unavailable",
+                    "message": "Wayland clipboard is unavailable. Use native Ctrl+C and try reading again.",
+                    "requestId": tok.request_id,
+                }
+            return {
+                "status": "ok",
+                "text": proc.stdout,
+                "requestId": tok.request_id,
+            }
 
         if name == "get_screen_info":
             bounds = self.input_ctrl.logical_bounds if self.input_ctrl else (0, 0, 0, 0)
@@ -869,6 +888,67 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="url", summary=f"Open URL: {parsed.hostname}", status="dispatched", target_ref=url, result=res)
                 return res
 
+            if name == "search_web":
+                query = str(args.get("query", "")).strip()
+                if not query:
+                    return {"status": "error", "message": "Search query cannot be empty."}
+                engine = str(args.get("engine", "google")).strip().lower()
+                engine_urls = {
+                    "google": "https://www.google.com/search?q=",
+                    "bing": "https://www.bing.com/search?q=",
+                    "duckduckgo": "https://duckduckgo.com/?q=",
+                }
+                url = engine_urls.get(engine, engine_urls["google"]) + quote_plus(query)
+                return self._execute_locked(
+                    "open_url",
+                    {"url": url},
+                    tok,
+                    task_id=task_id,
+                    step_index=step_index,
+                    effective_scope=effective_scope,
+                )
+
+            if name == "open_browser_tab":
+                ctrl = self._require_input(tok)
+                ctrl.hotkey(["ctrl", "t"])
+                time.sleep(0.25)
+                url = str(args.get("url", "")).strip()
+                if url:
+                    parsed = urlparse(url)
+                    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                        return {"status": "error", "message": "Only http:// and https:// URLs are allowed."}
+                    ctrl.hotkey(["ctrl", "l"])
+                    ctrl.type_text(url, char_delay=sp["char_delay"], cancel_event=tok)
+                    ctrl.press_key("enter")
+                self._push_fresh_frame()
+                return {"status": "ok", "new_tab": True, "url": url or None}
+
+            if name in ("copy_selected_text", "copy_to_clipboard"):
+                ctrl = self._require_input(tok)
+                ctrl.hotkey(["ctrl", "c"])
+                time.sleep(0.15)
+                proc = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2)
+                if proc.returncode != 0:
+                    return {"status": "outcome_unknown", "message": "Copy shortcut sent, but the Wayland clipboard could not be read."}
+                return {"status": "verified", "text": proc.stdout}
+
+            if name == "write_clipboard":
+                text = str(args.get("text", ""))
+                proc = subprocess.run(["wl-copy"], input=text, text=True, capture_output=True, timeout=2)
+                if proc.returncode != 0:
+                    return {"status": "error", "message": "Could not write to the Wayland clipboard."}
+                if bool(args.get("paste", False)):
+                    ctrl = self._require_input(tok)
+                    ctrl.hotkey(["ctrl", "v"])
+                    self._push_fresh_frame()
+                return {"status": "verified", "characters": len(text)}
+
+            if name == "paste_from_clipboard":
+                ctrl = self._require_input(tok)
+                ctrl.hotkey(["ctrl", "v"])
+                self._push_fresh_frame()
+                return {"status": "verified", "pasted": True}
+
             if name == "wait_seconds":
                 secs = max(0.1, min(10.0, float(args.get("seconds", 1.0))))
                 end = time.monotonic() + secs
@@ -1282,6 +1362,53 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
             description="Open an http:// or https:// URL when no existing tab match is requested.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {"url": {"type": "STRING"}}, "required": ["url"]},
+        ),
+        types.FunctionDeclaration(
+            name="open_browser_tab",
+            description="Create a new browser tab using native browser keyboard control, optionally navigate to an http/https URL.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {"url": {"type": "STRING"}}},
+        ),
+        types.FunctionDeclaration(
+            name="search_web",
+            description="Search the web and open results directly. Use Google by default.",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "query": {"type": "STRING"},
+                    "engine": {"type": "STRING", "description": "google, bing, or duckduckgo"},
+                },
+                "required": ["query"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="read_clipboard",
+            description="Read text currently available in the native Wayland clipboard.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {}},
+        ),
+        types.FunctionDeclaration(
+            name="copy_selected_text",
+            description="Copy the currently selected text with Ctrl+C and return the Wayland clipboard text.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {}},
+        ),
+        types.FunctionDeclaration(
+            name="write_clipboard",
+            description="Write text to the native Wayland clipboard, optionally pasting it immediately.",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {"text": {"type": "STRING"}, "paste": {"type": "BOOLEAN"}},
+                "required": ["text"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="paste_from_clipboard",
+            description="Paste the current native Wayland clipboard contents into the focused application.",
+            behavior=behavior,
+            parameters={"type": "OBJECT", "properties": {}},
         ),
         types.FunctionDeclaration(
             name="wait_seconds",

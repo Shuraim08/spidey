@@ -573,6 +573,7 @@ READ_ONLY_TOOLS = frozenset({
     "find_existing_window",
     "get_desktop_state",
     "get_screen_info",
+    "read_clipboard",
 })
 
 CREATION_TOOLS = frozenset({

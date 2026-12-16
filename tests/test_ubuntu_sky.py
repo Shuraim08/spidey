@@ -18,6 +18,8 @@ from ubuntu_sky.desktop_tools import (
 )
 from ubuntu_sky.input_ei import EVDEV_KEYS, US_CHAR_MAP
 from ubuntu_sky.ui import FloatingSkyWindow, SkyUiBridge
+from ubuntu_sky.gemini_live import SPIDEY_SYSTEM_PROMPT
+from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
 
 
 def test_default_config_uses_free_tier_gemini_4_live(tmp_path, monkeypatch):
@@ -59,6 +61,12 @@ def test_tool_declarations_non_blocking_valid():
         "launch_application",
         "switch_window",
         "open_url",
+        "open_browser_tab",
+        "search_web",
+        "read_clipboard",
+        "copy_selected_text",
+        "write_clipboard",
+        "paste_from_clipboard",
         "wait_seconds",
         "get_screen_info",
     }
@@ -67,6 +75,21 @@ def test_tool_declarations_non_blocking_valid():
     assert "run_terminal_command" not in names
     for d in tools[0].function_declarations:
         assert str(d.behavior).endswith("NON_BLOCKING")
+
+
+def test_system_prompt_restores_general_desktop_control():
+    assert "active desktop-operating assistant" in SPIDEY_SYSTEM_PROMPT
+    assert "Do not tell the user" in SPIDEY_SYSTEM_PROMPT
+    assert "open_application" in SPIDEY_SYSTEM_PROMPT
+    assert "open_url" in SPIDEY_SYSTEM_PROMPT
+
+
+def test_antigravity_is_in_allowlisted_launch_entries():
+    resolved = resolve_launchable_desktop_id("Google Antigravity")
+    assert resolved in (
+        "antigravity_antigravity.desktop",
+        "antigravity-ide-snap_antigravity-ide.desktop",
+    )
 
 
 def test_coordinate_normalization_and_clamping():

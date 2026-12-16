@@ -29,6 +29,8 @@ APP_ALLOWLIST: Dict[str, List[str]] = {
     "vscode": ["code.desktop", "code_code.desktop"],
     "code": ["code.desktop", "code_code.desktop"],
     "spotify": ["spotify.desktop", "com.spotify.Client.desktop"],
+    "antigravity": ["antigravity_antigravity.desktop", "antigravity-ide-snap_antigravity-ide.desktop"],
+    "google antigravity": ["antigravity_antigravity.desktop", "antigravity-ide-snap_antigravity-ide.desktop"],
     "libreoffice": ["libreoffice-startcenter.desktop", "libreoffice-writer.desktop", "libreoffice-calc.desktop"],
     "writer": ["libreoffice-writer.desktop"],
     "calc": ["libreoffice-calc.desktop"],
