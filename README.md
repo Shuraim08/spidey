@@ -4,28 +4,37 @@ Native Ubuntu 24.04 GNOME Wayland AI desktop assistant powered by **Gemini Live 
 
 ## Features
 
-- **Native Wayland Operation**: Uses `org.freedesktop.portal.ScreenCast` + `PipeWire` (`pipewiresrc`) for screen capture and `org.freedesktop.portal.RemoteDesktop` (`ConnectToEIS`) + `libei` + `libxkbcommon` for smooth cursor movement, clicking, dragging, scrolling, typing, and shortcuts. Preserves native GNOME touchpad gestures without Xorg or root privileges.
-- **Audio Intelligence & False Barge-In Fix**:
+- **Native Wayland Operation & GNOME Top-Panel Integration**: Uses `org.freedesktop.portal.ScreenCast` + `PipeWire` (`pipewiresrc`) for screen capture and `org.freedesktop.portal.RemoteDesktop` (`ConnectToEIS`) + `libei` + `libxkbcommon` for smooth cursor movement, clicking, dragging, scrolling, typing, and shortcuts. Preserves native GNOME touchpad gestures without Xorg or root privileges. Includes a permanent GNOME Shell 46 top-panel indicator (`spidey@local`) and global `spidey` CLI command.
+- **Human Conversation Intelligence & False Barge-In Protection**:
   - PipeWire `module-echo-cancel` (`libspa-aec-webrtc.so`) with actual speaker playback routed to `spidey_aec_sink` as the echo reference and `webrtc.gain_control=false`.
-  - Client-side `AudioIntelligenceProcessor` (`ubuntu_sky/audio_dsp.py`): 100 Hz high-pass filter, spectral noise suppression + 250–3600 Hz speech-band validation, adaptive noise-floor estimation, WebRTC VAD, 300 ms pre-roll buffer, 300–400 ms sustained-speech confirmation for barge-in, and ~900 ms end-of-turn silence hang.
-  - Low-sensitivity Gemini Live VAD (`START_SENSITIVITY_LOW` / `END_SENSITIVITY_LOW`) plus optional client-controlled `activity_start` / `activity_end` messages.
-- **SPIDEY Persona & Multilingual Voice**:
-  - Warm, quick-witted, approachable persona supporting English, Hindi, and Urdu (including natural code-switching), defaulting to `Puck` with in-app voice preview/audition.
-- **Royal Liquid Glass Interface & Living Energy Core**:
-  - Automatic GNOME light/dark theme adaptation (`org.freedesktop.portal.Settings` / `gsettings`) plus manual Light (`#F8F5EF` / `#392E25`) and Dark (`#161513` / `#F3ECE1`) overrides.
-  - Three synchronized modes: **Horizontal Pill**, **Picture-in-Picture** (~200×200), and **Mini Floating Orb** (72×72), plus an **Expanded Conversation, History & Memory Drawer**.
-- **Zero-Quota Dormant Activation & Permanent Memory**:
-  - Local `"Spidey"` wake-word detection via offline Vosk grammar (`vosk-model-small-en-us-0.15`), GNOME custom global shortcut (`Ctrl+Alt+Space`), single-instance IPC, system tray integration, and local SQLite + FTS5 conversational memory.
-  - GNOME Keyring storage (`keyring` / Secret Service) for `GEMINI_API_KEY`.
+  - Two-stage barge-in (`ubuntu_sky/audio_dsp.py`, `ubuntu_sky/audio_io.py`, `ubuntu_sky/gemini_live.py`): gentle `0.25x` playback ducking on tentative speech (~80 ms), full speaker flush and post-interruption stale-audio suppression on sustained validated speech (~360 ms), plus cough/breath/keyclick rejection and strict client-controlled VAD (`activity_start` / `activity_end`) with server fallback.
+  - Multilingual conversational turn manager (`ubuntu_sky/conversation_manager.py`): recognizes backchannels (`"Hmm"`, `"Okay"`, `"Haan"`, `"Theek hai"`), incomplete sentences and thinking pauses (extending end-of-turn silence up to `1500–2500 ms`), short complete commands (`500–800 ms`), self-corrections, and task resume/pause/query/forget commands.
+- **Persistent Task Continuity & 4-Layer Context (`ubuntu_sky/task_manager.py`, `ubuntu_sky/context_manager.py`)**:
+  - Tracks multi-step desktop tasks, completed/pending steps, checkpoints, and confirmation/re-verification guards independently of the active WebSocket connection across unrelated questions, disconnects, and app restarts.
+  - Combines working conversational window + rolling summary, active task checkpoint, selective SQLite FTS5 retrieval, and explicit user preferences.
+- **15-Day Rolling Retention & Storage Controls (`ubuntu_sky/memory_db.py`)**:
+  - Automatically prunes historical sessions, messages, summaries, FTS5 entries, action logs, and session-derived facts older than the configurable retention period (default `15` days) while preserving explicit preferences, API/theme/voice settings, and unfinished tasks.
+  - Displays actual measured DB/WAL/total disk usage and manual cleanup controls in **Settings → Memory**.
+- **SPIDEY Identity, Royal Liquid Glass & Zero-Quota Wake Word**:
+  - Custom SPIDEY spider emblem integrated into the 9-state audio-reactive energy core across **Horizontal Pill**, **Picture-in-Picture** (~200×200), **Mini Floating Orb** (72×72), and **Expanded Drawer**.
+  - English, Hindi, and Urdu support (`Puck` default voice), offline Vosk `"Spidey"` wake word, GNOME custom shortcut (`Ctrl+Alt+Space`), and GNOME Keyring credential storage.
 
 ## Quick Start
 
-1. Launch **SPIDEY** from the Ubuntu Applications menu (`spidey.desktop`) or run:
+1. Launch **SPIDEY** from the Ubuntu Applications menu (`spidey.desktop`), the GNOME top-panel spider icon, or run:
    ```bash
-   ./run.sh
+   spidey
    ```
+   (Or inside the repository: `./run.sh`.)
 2. Open **Settings (⚙) → Intelligence** to store your Google AI Studio `GEMINI_API_KEY` (stored in GNOME Keyring, or exported as `GEMINI_API_KEY`).
 3. Say **"Spidey"**, press **Ctrl+Alt+Space**, or click **Wake** and approve the GNOME Wayland ScreenCast + RemoteDesktop portal dialog.
+
+## Verification
+
+- Automated tests: `.venv/bin/pytest -v` (**33 / 33 passed**).
+- Live PipeWire WebRTC AEC + VAD check: `.venv/bin/python poc/07_audio_aec_vad.py`.
+- Live `gemini-4-live` multi-turn Phase 2 E2E suite: `.venv/bin/python -u poc/08_live_gemini_e2e.py`.
+- See [TEST_REPORT.md](TEST_REPORT.md) and [CHANGELOG.md](CHANGELOG.md) for detailed metrics and honest scope notes.
 
 ## Screenshots
 

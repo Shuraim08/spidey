@@ -80,8 +80,9 @@ class SkyConfig:
     echo_cancellation: bool = True
     interruption_sensitivity: float = 0.45
     end_of_speech_delay_ms: int = 900
+    adaptive_eot_enabled: bool = True
     pre_roll_ms: int = 300
-    use_client_vad_control: bool = False
+    use_client_vad_control: bool = True
     mic_device: str = ""
     speaker_device: str = ""
 
@@ -119,8 +120,10 @@ class SkyConfig:
     inactivity_timeout_sec: int = 90
     auto_start_enabled: bool = False
 
-    # Memory
+    # Memory & Retention
     temporary_mode: bool = False
+    retention_days: int = 15
+    last_cleanup_ts: float = 0.0
 
     extra: dict = field(default_factory=dict)
 

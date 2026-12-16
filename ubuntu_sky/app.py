@@ -23,6 +23,8 @@ from ubuntu_sky.audio_io import (
     PipeWireEchoCanceller,
 )
 from ubuntu_sky.config import APP_DIR, LOG_PATH, SkyConfig
+from ubuntu_sky.context_manager import ContextManager
+from ubuntu_sky.conversation_manager import ConversationTurnManager
 from ubuntu_sky.desktop_tools import DesktopActionExecutor
 from ubuntu_sky.gemini_live import GeminiLiveSessionManager
 from ubuntu_sky.input_ei import WaylandInputController
@@ -30,6 +32,7 @@ from ubuntu_sky.memory_db import MemoryStore
 from ubuntu_sky.portal import DesktopPortalSession, PortalError
 from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
 from ubuntu_sky.sound_fx import SoundEffectsPlayer
+from ubuntu_sky.task_manager import PersistentTaskManager
 from ubuntu_sky.theme import GnomeThemeWatcher, resolve_palette
 from ubuntu_sky.ui import ConsentDialog, FloatingSkyWindow, SettingsDialog, SkyUiBridge
 from ubuntu_sky.wake_word import LocalWakeWordDetector
@@ -97,6 +100,21 @@ class SpideyApp(QtCore.QObject):
         self.log = _setup_logging()
         self.cfg = SkyConfig.load()
         self.memory = MemoryStore()
+        self.task_manager = PersistentTaskManager(self.memory)
+        self.context_manager = ContextManager(self.memory, self.task_manager)
+        self.conversation_manager = ConversationTurnManager(
+            base_eot_ms=self.cfg.end_of_speech_delay_ms,
+            adaptive_eot=self.cfg.adaptive_eot_enabled,
+        )
+
+        # Startup 15-day rolling retention cleanup & unfinished task checkpoint recovery
+        cleanup_res = self.memory.run_retention_cleanup(retention_days=self.cfg.retention_days, vacuum=True)
+        self.cfg.last_cleanup_ts = time.time()
+        self.cfg.save()
+        if any(cleanup_res.values()):
+            self.log.info("Startup retention cleanup: %s", cleanup_res)
+
+        self._recovered_task = self.task_manager.mark_startup_recovery()
         self.current_session_id: Optional[int] = (
             None if self.cfg.temporary_mode else self.memory.create_session("New Conversation")
         )
@@ -115,6 +133,7 @@ class SpideyApp(QtCore.QObject):
             interruption_sensitivity=self.cfg.interruption_sensitivity,
             end_of_speech_delay_ms=self.cfg.end_of_speech_delay_ms,
             pre_roll_ms=self.cfg.pre_roll_ms,
+            on_diag=self.conversation_manager.diagnostics.record,
         )
         self.wake_detector = LocalWakeWordDetector(
             sensitivity=self.cfg.wake_word_sensitivity,
@@ -141,6 +160,11 @@ class SpideyApp(QtCore.QObject):
         self._inactivity_timer = QtCore.QTimer(self)
         self._inactivity_timer.setInterval(5000)
         self._inactivity_timer.timeout.connect(self._check_inactivity)
+
+        self._retention_timer = QtCore.QTimer(self)
+        self._retention_timer.setInterval(6 * 3600 * 1000)  # Periodic 6h retention & WAL checkpoint
+        self._retention_timer.timeout.connect(self._run_periodic_retention)
+        self._retention_timer.start()
 
         self._pip_debounce = QtCore.QTimer(self)
         self._pip_debounce.setSingleShot(True)
@@ -303,6 +327,11 @@ class SpideyApp(QtCore.QObject):
             "system",
             "SPIDEY ready on Ubuntu 24.04 GNOME Wayland. Say 'Spidey', press Ctrl+Alt+Space, or click Wake.",
         )
+        if self._recovered_task is not None:
+            self.window.append_feed(
+                "system",
+                f"Unfinished task checkpoint restored ({self._recovered_task.status}): {self._recovered_task.objective}. Say 'Continue' or 'Where were we?' to resume.",
+            )
         self._start_dormant_listener()
 
     def _start_dormant_listener(self) -> None:
@@ -449,6 +478,7 @@ class SpideyApp(QtCore.QObject):
             speaker = AudioPlayback(
                 device=spk_dev,
                 on_level=lambda lvl: self.bridge.spk_level_changed.emit(lvl),
+                on_underrun=lambda detail: self.conversation_manager.diagnostics.record("playback_buffer_underrun", detail),
             )
             speaker.start()
             self.sfx.speaker = speaker
@@ -470,6 +500,7 @@ class SpideyApp(QtCore.QObject):
             executor = DesktopActionExecutor(
                 input_ctrl,
                 screen_cap,
+                task_manager=self.task_manager,
                 allow_desktop_control=self.cfg.allow_desktop_control,
                 require_confirm_consequential=self.cfg.require_confirm_consequential,
                 confirm_callback=self._confirm_from_worker,
@@ -490,6 +521,9 @@ class SpideyApp(QtCore.QObject):
                 screen_cap,
                 mic,
                 speaker,
+                conversation_manager=self.conversation_manager,
+                context_manager=self.context_manager,
+                task_manager=self.task_manager,
                 memory_context_provider=self.memory.retrieve_relevant_context,
                 on_status=lambda st, msg: self.bridge.status_changed.emit(st, msg),
                 on_transcript=lambda r, t: self.bridge.transcript_received.emit(r, t),
@@ -551,7 +585,23 @@ class SpideyApp(QtCore.QObject):
         if self.current_session_id is None:
             self.current_session_id = self.memory.create_session("New Conversation")
         self.memory.append_message(self.current_session_id, role, text, temporary=False)
+        summary = self.context_manager.get_rolling_summary()
+        if summary:
+            self.memory.update_session_summary(self.current_session_id, summary)
         self.bridge.history_dirty.emit()
+
+    def _run_periodic_retention(self) -> None:
+        # Run DB cleanup safely without vacuuming during active speech/playback
+        active_audio = bool(self.live is not None and (self.speaker and self.speaker.playback_state()[0]))
+        res = self.memory.run_retention_cleanup(
+            retention_days=self.cfg.retention_days,
+            vacuum=(not active_audio),
+        )
+        self.cfg.last_cleanup_ts = time.time()
+        self.cfg.save()
+        if any(res.values()):
+            self.log.info("Periodic retention cleanup: %s", res)
+            self.bridge.history_dirty.emit()
 
     def _check_inactivity(self) -> None:
         if self.live is None:
@@ -637,6 +687,10 @@ class SpideyApp(QtCore.QObject):
             end_of_speech_delay_ms=self.cfg.end_of_speech_delay_ms,
             pre_roll_ms=self.cfg.pre_roll_ms,
         )
+        self.conversation_manager.update_settings(
+            base_eot_ms=self.cfg.end_of_speech_delay_ms,
+            adaptive_eot=self.cfg.adaptive_eot_enabled,
+        )
         self.sfx.enabled = self.cfg.sfx_enabled
         self.sfx.volume = self.cfg.sfx_volume
         self.wake_detector.set_sensitivity(self.cfg.wake_word_sensitivity)
@@ -680,6 +734,7 @@ class SpideyApp(QtCore.QObject):
 
     @QtCore.Slot()
     def shutdown(self) -> None:
+        self._retention_timer.stop()
         self._theme_watcher.stop()
         self._stop_dormant_listener()
         self.sleep_session(play_chime=False)

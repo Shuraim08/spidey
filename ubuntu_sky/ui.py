@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import threading
 from pathlib import Path
 from typing import Optional
@@ -19,6 +20,14 @@ from ubuntu_sky.wake_word import (
     is_vosk_model_installed,
     register_gnome_shortcut,
 )
+
+
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.2f} MB"
 
 
 class SkyUiBridge(QtCore.QObject):
@@ -224,11 +233,15 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("Interruption Sensitivity:", self.int_sens_slider)
 
         self.eot_spin = QtWidgets.QSpinBox()
-        self.eot_spin.setRange(400, 2200)
+        self.eot_spin.setRange(400, 2500)
         self.eot_spin.setSingleStep(50)
         self.eot_spin.setSuffix(" ms")
         self.eot_spin.setValue(int(self.cfg.end_of_speech_delay_ms))
-        form.addRow("End-of-Speech Delay:", self.eot_spin)
+        form.addRow("Base End-of-Speech Delay:", self.eot_spin)
+
+        self.chk_adaptive_eot = QtWidgets.QCheckBox("Adaptive turn-taking timing (550–2500 ms for short vs incomplete turns)")
+        self.chk_adaptive_eot.setChecked(self.cfg.adaptive_eot_enabled)
+        form.addRow("", self.chk_adaptive_eot)
 
         self.chk_aec = QtWidgets.QCheckBox("WebRTC Acoustic Echo Cancellation (PipeWire speaker reference)")
         self.chk_aec.setChecked(self.cfg.echo_cancellation)
@@ -369,13 +382,26 @@ class SettingsDialog(QtWidgets.QDialog):
         w = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(w)
 
+        top_form = QtWidgets.QFormLayout()
+        self.retention_spin = QtWidgets.QSpinBox()
+        self.retention_spin.setRange(1, 365)
+        self.retention_spin.setSuffix(" days")
+        self.retention_spin.setValue(int(self.cfg.retention_days))
+        top_form.addRow("Conversation Retention:", self.retention_spin)
+
+        self.storage_summary_lbl = QtWidgets.QLabel("Measuring local storage...")
+        self.storage_summary_lbl.setWordWrap(True)
+        self.storage_summary_lbl.setObjectName("MutedLabel")
+        top_form.addRow("Measured Storage:", self.storage_summary_lbl)
+        layout.addLayout(top_form)
+
         self.chk_temp_mode = QtWidgets.QCheckBox("Temporary conversation mode (do not save messages or facts)")
         self.chk_temp_mode.setChecked(self.cfg.temporary_mode)
         layout.addWidget(self.chk_temp_mode)
 
         add_row = QtWidgets.QHBoxLayout()
         self.fact_input = QtWidgets.QLineEdit()
-        self.fact_input.setPlaceholderText("Add a remembered fact or preference...")
+        self.fact_input.setPlaceholderText("Add a remembered fact or explicit preference...")
         self.add_fact_btn = QtWidgets.QPushButton("Remember")
         self.add_fact_btn.clicked.connect(self._on_add_fact)
         add_row.addWidget(self.fact_input, stretch=1)
@@ -386,18 +412,22 @@ class SettingsDialog(QtWidgets.QDialog):
         layout.addWidget(self.facts_list, stretch=1)
 
         btn_row = QtWidgets.QHBoxLayout()
-        self.del_fact_btn = QtWidgets.QPushButton("Delete Selected Fact")
+        self.del_fact_btn = QtWidgets.QPushButton("Delete Fact")
         self.del_fact_btn.clicked.connect(self._on_delete_fact)
-        self.export_btn = QtWidgets.QPushButton("Export History (.md)")
+        self.cleanup_now_btn = QtWidgets.QPushButton("Run Cleanup Now")
+        self.cleanup_now_btn.clicked.connect(self._on_run_cleanup_now)
+        self.export_btn = QtWidgets.QPushButton("Export (.md)")
         self.export_btn.clicked.connect(self._on_export_memory)
-        self.clear_mem_btn = QtWidgets.QPushButton("Clear All Memory")
+        self.clear_mem_btn = QtWidgets.QPushButton("Clear History")
         self.clear_mem_btn.clicked.connect(self._on_clear_memory)
         btn_row.addWidget(self.del_fact_btn)
+        btn_row.addWidget(self.cleanup_now_btn)
         btn_row.addWidget(self.export_btn)
         btn_row.addWidget(self.clear_mem_btn)
         layout.addLayout(btn_row)
 
         self._reload_facts()
+        self._refresh_storage_stats()
         self.tabs.addTab(w, "Memory")
 
     def _build_desktop_tab(self) -> None:
@@ -426,6 +456,52 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("Safety:", stop_lbl)
 
         self.tabs.addTab(w, "Desktop Control")
+
+    def _refresh_storage_stats(self) -> None:
+        if self.memory is None:
+            self.storage_summary_lbl.setText("Memory database unavailable.")
+            return
+        next_ts = (self.cfg.last_cleanup_ts + 21600.0) if self.cfg.last_cleanup_ts else 0.0
+        st = self.memory.get_storage_stats(
+            retention_days=int(self.retention_spin.value()),
+            last_cleanup_ts=self.cfg.last_cleanup_ts,
+            next_cleanup_ts=next_ts,
+        )
+        oldest_str = (
+            datetime.fromtimestamp(st.oldest_session_ts).strftime("%Y-%m-%d %H:%M")
+            if st.oldest_session_ts
+            else "None"
+        )
+        next_str = (
+            datetime.fromtimestamp(st.next_cleanup_ts).strftime("%Y-%m-%d %H:%M")
+            if st.next_cleanup_ts > 0
+            else "Scheduled on next 6h cycle / startup"
+        )
+        self.storage_summary_lbl.setText(
+            f"Conversations: {st.session_count} · Messages: {st.message_count} · Facts: {st.fact_count}\n"
+            f"SQLite + WAL size: {_fmt_bytes(st.db_bytes)} (WAL {_fmt_bytes(st.wal_bytes)}) · "
+            f"Total SPIDEY storage: {_fmt_bytes(st.total_spidey_bytes)}\n"
+            f"Oldest retained: {oldest_str} · Next cleanup: {next_str}"
+        )
+
+    def _on_run_cleanup_now(self) -> None:
+        if self.memory is None:
+            return
+        days = int(self.retention_spin.value())
+        res = self.memory.run_retention_cleanup(retention_days=days, vacuum=True)
+        import time as _time
+        self.cfg.last_cleanup_ts = _time.time()
+        self.cfg.retention_days = days
+        self.cfg.save()
+        self._reload_facts()
+        self._refresh_storage_stats()
+        self.bridge.history_dirty.emit()
+        QtWidgets.QMessageBox.information(
+            self,
+            "Storage Cleanup Complete",
+            f"Removed {res['removed_sessions']} expired session(s), "
+            f"{res['removed_messages']} message(s), and {res['removed_facts']} derived fact(s).",
+        )
 
     def _reload_facts(self) -> None:
         self.facts_list.clear()
@@ -474,11 +550,12 @@ class SettingsDialog(QtWidgets.QDialog):
         if self.memory is None:
             return
         ans = QtWidgets.QMessageBox.question(
-            self, "Clear All Memory", "Permanently delete all saved conversations and remembered facts?"
+            self, "Clear Conversation History", "Permanently delete all saved conversation history (explicit preferences are preserved)?"
         )
         if ans == QtWidgets.QMessageBox.StandardButton.Yes:
-            self.memory.clear_all_memory()
+            self.memory.clear_all_memory(preserve_explicit_preferences=True)
             self._reload_facts()
+            self._refresh_storage_stats()
             self.bridge.history_dirty.emit()
 
     def _on_preview_voice(self) -> None:
@@ -567,6 +644,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cfg.mic_sensitivity = self.mic_sens_slider.value() / 100.0
         self.cfg.interruption_sensitivity = self.int_sens_slider.value() / 100.0
         self.cfg.end_of_speech_delay_ms = int(self.eot_spin.value())
+        self.cfg.adaptive_eot_enabled = self.chk_adaptive_eot.isChecked()
         self.cfg.echo_cancellation = self.chk_aec.isChecked()
         self.cfg.noise_suppression = self.chk_ns.isChecked()
         self.cfg.use_client_vad_control = self.chk_client_vad.isChecked()
@@ -586,6 +664,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cfg.inactivity_timeout_sec = int(self.inactivity_spin.value())
 
         self.cfg.temporary_mode = self.chk_temp_mode.isChecked()
+        self.cfg.retention_days = int(self.retention_spin.value())
 
         self.cfg.screen_stream_on_start = self.chk_screen_start.isChecked()
         self.cfg.allow_desktop_control = self.chk_control.isChecked()

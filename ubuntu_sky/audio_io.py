@@ -308,17 +308,19 @@ class MicrophoneCapture:
 
 
 class AudioPlayback:
-    """Plays 24 kHz 16-bit LE mono PCM audio with echo-reference routing and instant flush."""
+    """Plays 24 kHz 16-bit LE mono PCM audio with echo-reference routing, soft-ducking, and instant flush."""
 
     def __init__(
         self,
         sample_rate: int = OUTPUT_SAMPLE_RATE,
         device: Optional[str] = None,
         on_level: Optional[Callable[[float], None]] = None,
+        on_underrun: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._sample_rate = sample_rate
         self._device = device
         self._on_level = on_level
+        self._on_underrun = on_underrun
         self._pipeline: Optional[Gst.Pipeline] = None
         self._appsrc = None
         self._lock = threading.Lock()
@@ -327,9 +329,18 @@ class AudioPlayback:
         self._buffered_until = 0.0
         self._last_raw_rms = 0.0
         self._external_active_until = 0.0
+        self._duck_gain = 1.0
+        self._expecting_stream = False
 
     def set_device(self, device: Optional[str]) -> None:
         self._device = device
+
+    def set_ducked(self, ducked: bool) -> None:
+        """Gently ducks playback during tentative speech before confirming interruption."""
+        self._duck_gain = 0.25 if ducked else 1.0
+
+    def set_expecting_stream(self, active: bool) -> None:
+        self._expecting_stream = bool(active)
 
     def mark_external_playback(self, duration_sec: float, rms: float = 0.12) -> None:
         """Marks short local chime playback so echo/reverb guard stays aware."""
@@ -370,26 +381,36 @@ class AudioPlayback:
     def write(self, pcm_bytes: bytes) -> None:
         if not pcm_bytes:
             return
-        chunk_sec = len(pcm_bytes) / float(self._sample_rate * 2)
         now = time.monotonic()
+        if self._expecting_stream and self._buffered_until > 0 and now > self._buffered_until:
+            if self._on_underrun is not None:
+                self._on_underrun(f"Playback buffer gap of {(now - self._buffered_until)*1000:.0f} ms")
+        chunk_sec = len(pcm_bytes) / float(self._sample_rate * 2)
         self._last_write_time = now
         self._buffered_until = max(now, self._buffered_until) + chunk_sec + 0.30
         raw_rms = compute_raw_rms(pcm_bytes)
         self._last_raw_rms = 0.6 * self._last_raw_rms + 0.4 * raw_rms
 
+        out_bytes = pcm_bytes
+        if self._duck_gain < 0.99:
+            arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) * self._duck_gain
+            out_bytes = np.clip(arr, -32768.0, 32767.0).astype(np.int16).tobytes()
+
         with self._lock:
             if not self._running or self._appsrc is None:
                 return
-            buf = Gst.Buffer.new_wrapped(pcm_bytes)
+            buf = Gst.Buffer.new_wrapped(out_bytes)
             self._appsrc.emit("push-buffer", buf)
         if self._on_level is not None:
-            self._on_level(compute_rms_level(pcm_bytes))
+            self._on_level(compute_rms_level(out_bytes))
 
     def flush(self) -> None:
         """Immediately clears buffered audio on confirmed barge-in or emergency stop."""
         with self._lock:
             self._buffered_until = 0.0
             self._last_raw_rms = 0.0
+            self._duck_gain = 1.0
+            self._expecting_stream = False
             if not self._running or self._pipeline is None:
                 return
             try:

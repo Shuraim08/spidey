@@ -17,6 +17,7 @@ from google.genai import types
 
 from ubuntu_sky.input_ei import WaylandInputController
 from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
+from ubuntu_sky.task_manager import PersistentTaskManager
 
 DANGEROUS_TEXT_PATTERNS = [
     re.compile(r"\brm\s+-[a-z]*r[a-z]*f\b", re.IGNORECASE),
@@ -118,6 +119,7 @@ class DesktopActionExecutor:
         input_ctrl: Optional[WaylandInputController],
         screen_cap: Optional[PipeWireScreenCapture],
         *,
+        task_manager: Optional[PersistentTaskManager] = None,
         allow_desktop_control: bool = True,
         require_confirm_consequential: bool = True,
         confirm_callback: Optional[Callable[[str, str], bool]] = None,
@@ -126,6 +128,7 @@ class DesktopActionExecutor:
     ) -> None:
         self.input_ctrl = input_ctrl
         self.screen_cap = screen_cap
+        self.task_manager = task_manager
         self.allow_desktop_control = allow_desktop_control
         self.require_confirm_consequential = require_confirm_consequential
         self.confirm_callback = confirm_callback
@@ -135,8 +138,13 @@ class DesktopActionExecutor:
         self._exec_lock = threading.Lock()
 
     def interrupt(self) -> None:
-        """Signals immediate cancellation of any ongoing mouse/keyboard/wait action."""
+        """Signals immediate cancellation of any ongoing mouse/keyboard/wait action without deleting active task."""
         self.cancel_event.set()
+        if self.task_manager is not None:
+            try:
+                self.task_manager.pause_active_task("interrupted")
+            except Exception:
+                pass
 
     def clear_interrupt(self) -> None:
         self.cancel_event.clear()
@@ -148,6 +156,11 @@ class DesktopActionExecutor:
         nx: Optional[float] = None,
         ny: Optional[float] = None,
     ) -> None:
+        if self.task_manager is not None and kind not in ("wait", "task"):
+            try:
+                self.task_manager.record_action_checkpoint(summary)
+            except Exception:
+                pass
         if self.on_action is not None:
             try:
                 self.on_action(kind, summary, nx, ny)
@@ -370,6 +383,58 @@ class DesktopActionExecutor:
                         "normalized_coord_system": "0..1000 for both x and y",
                     }
 
+                if name == "manage_task":
+                    if self.task_manager is None:
+                        return {"status": "error", "message": "Persistent task manager is not configured."}
+                    action = str(args.get("action", "status")).strip().lower()
+                    if action == "create":
+                        rec = self.task_manager.create_task(
+                            original_instruction=str(args.get("instruction", args.get("objective", "Desktop task"))),
+                            objective=str(args.get("objective", "")),
+                            plan=list(args.get("plan") or []),
+                            app_context=dict(args.get("app_context") or {}),
+                            status="executing",
+                        )
+                        self._emit_action("task", f"Started task: {rec.objective}")
+                        return {"status": "ok", "task_id": rec.task_id, "objective": rec.objective, "plan": rec.plan}
+                    if action == "advance_step":
+                        rec = self.task_manager.record_action_checkpoint(
+                            str(args.get("completed_step", "step completed")),
+                            verification=str(args.get("verification", "")),
+                            advance_step=True,
+                        )
+                        if not rec:
+                            return {"status": "none", "message": "No active task."}
+                        return {"status": "ok", "task_status": rec.status, "pending_steps": rec.pending_steps}
+                    if action == "pause":
+                        rec = self.task_manager.pause_active_task(str(args.get("reason", "paused_by_user")))
+                        return {"status": "ok" if rec else "none", "task_status": rec.status if rec else None}
+                    if action == "resume":
+                        verify = bool(args.get("screen_verified", False))
+                        if not verify:
+                            self._push_fresh_frame()
+                        res = self.task_manager.resume_active_task(
+                            screen_verified=verify,
+                            fresh_confirmation=bool(args.get("fresh_confirmation", False)),
+                        )
+                        return res
+                    if action == "complete":
+                        rec = self.task_manager.complete_active_task(str(args.get("verification", "")))
+                        return {"status": "ok" if rec else "none"}
+                    if action == "forget":
+                        rec = self.task_manager.forget_active_task()
+                        return {"status": "ok" if rec else "none", "message": "Active task cancelled."}
+                    if action == "await_clarification":
+                        cur = self.task_manager.get_active_task()
+                        if cur:
+                            self.task_manager.set_status(cur.task_id, "awaiting_clarification")
+                        return {"status": "ok"}
+                    return {
+                        "status": "ok",
+                        "summary": self.task_manager.format_task_status_for_user(),
+                        "checkpoint": self.task_manager.format_task_checkpoint_for_prompt(),
+                    }
+
                 if name == "run_terminal_command":
                     cmd = str(args["command"]).strip()
                     if not self._confirm(
@@ -544,6 +609,33 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
             description="Refresh the screen capture and return display coordinate dimensions.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {}},
+        ),
+        types.FunctionDeclaration(
+            name="manage_task",
+            description=(
+                "Create, track, pause, resume, verify, complete, or forget persistent multi-step desktop tasks. "
+                "Call action='create' before multi-step tasks, 'advance_step' after verifying each step, "
+                "'resume' with screen_verified=true only after visually checking the refreshed screen, and 'complete' when finished."
+            ),
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "action": {
+                        "type": "STRING",
+                        "description": "One of: create, advance_step, pause, resume, status, complete, forget, await_clarification.",
+                    },
+                    "instruction": {"type": "STRING"},
+                    "objective": {"type": "STRING"},
+                    "plan": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "completed_step": {"type": "STRING"},
+                    "verification": {"type": "STRING"},
+                    "reason": {"type": "STRING"},
+                    "screen_verified": {"type": "BOOLEAN"},
+                    "fresh_confirmation": {"type": "BOOLEAN"},
+                },
+                "required": ["action"],
+            },
         ),
         types.FunctionDeclaration(
             name="run_terminal_command",
