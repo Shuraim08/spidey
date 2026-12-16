@@ -530,10 +530,20 @@ class X11WindowManager:
         if current:
             self._previous_window = current
         self.connection.activate_window(window)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if self.connection.active_window() == window:
+                return {
+                    "status": "verified",
+                    "operation": "switch",
+                    "workspace": self.connection.current_workspace(),
+                    "createdWindows": 0,
+                }
+            time.sleep(0.015)
         return {
-            "status": "verified",
+            "status": "timeout",
             "operation": "switch",
-            "workspace": self.connection.current_workspace(),
+            "message": "X11 window activation was dispatched, but active focus was not verified.",
             "createdWindows": 0,
         }
 

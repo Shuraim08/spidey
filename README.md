@@ -1,6 +1,6 @@
 # SPIDEY
 
-Native Ubuntu 24.04 GNOME Wayland AI desktop assistant powered by **Gemini Live API** (`gemini-4-live`), **XDG Desktop Portal** (`ScreenCast` + `RemoteDesktop`), **PipeWire WebRTC AEC**, **libei**, **SQLite FTS5**, and **PySide6** in the **Royal Liquid Glass** aesthetic.
+Native Ubuntu 24.04 GNOME AI desktop assistant (**Xorg/X11** & **Wayland**) powered by **Gemini Live API** (`gemini-4-live`), **X11/XTest/EWMH** (under Xorg) and **XDG Desktop Portal** (`ScreenCast` + `RemoteDesktop` + `libei` under Wayland), **PipeWire WebRTC AEC**, **SQLite FTS5**, and **PySide6** in the **Royal Liquid Glass** aesthetic.
 
 ## Features
 

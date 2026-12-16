@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.0.0-phase4-x11] - 2026-12-16 — Phase 4: Native X11 (Xorg) Backend & General Computer Control
+
+### Added
+- Native X11 backend (`ubuntu_sky/desktop_backend.py`, `ubuntu_sky/x11_backend.py`) with automatic display-server detection (`detect_display_backend()`), EWMH `X11WindowManager`, XTest `X11InputController`, `X11ScreenCapture` (`2880×1800` grab `p50=47.6 ms`, `1280×800` JPEG `p50=42.8 ms`), and `QtClipboardBroker` (`ubuntu_sky/app.py`).
+- `poc/12_x11_native.py` and `poc/13_phase4_x11_live_acceptance.py` for live X11 + `gemini-4-live` verification.
+- `PHASE4_X11_REPORT.md` and `PHASE4_HANDOVER.md`.
+
+### Fixed
+- `X11WindowManager.activate_window()` (`ubuntu_sky/x11_backend.py`) now polls `self.connection.active_window() == window` (up to `1.0 s`) before returning `"verified"`.
+- `open_application` / `launch_application` (`ubuntu_sky/desktop_tools.py`) now routes through `self.router.open_application(...)` when `self.router.native_desktop is not None`, focusing already-open X11 windows without launching duplicates.
+- `open_browser_tab` (`ubuntu_sky/desktop_tools.py`) focuses an existing Chrome window (or falls back to `open_url`) before `Ctrl+T` when a non-browser window is active.
+- Concurrent read-only query threads (`spidey-read-*` in `ubuntu_sky/desktop_tools.py`) now guard `fut.set_result(...)` against `InvalidStateError` on `emergency_stop()` cancellation.
+
+### Verification
+- `QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q`: **59 passed in 17.71s**.
+- `QT_QPA_PLATFORM=xcb .venv/bin/python ./poc/12_x11_native.py`: **passed**.
+- Live X11 + `gemini-4-live` acceptance (`poc/13_phase4_x11_live_acceptance.py`): verified Calculator (`125×48`), Antigravity non-duplicating switch, VS Code scratch, Chrome hyperlink click, YouTube/Google tabs, workspace switching, multiline Chrome → editor transfer, `20/20` clipboard/keyboard rounds, `emergency_stop`, and reconnect.
+
 ## [Unreleased] - Phase 3 completion & verification (2026-12-16)
 
 ### Fixed

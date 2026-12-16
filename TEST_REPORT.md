@@ -1,6 +1,16 @@
 # SPIDEY Test & Verification Report
 
-**Environment:** Ubuntu 24.04.5 LTS · GNOME Wayland (`wayland-0`) · GNOME Shell 46 · Intel Core i7 MacBook Pro · Python 3.12.3 · PipeWire 1.0.5 (`libspa-aec-webrtc.so`) · `libei` 1.2.1
+**Environment:** Ubuntu 24.04.5 LTS · GNOME Shell 46 · Xorg (`DISPLAY=:0`, `2880×1800`) & Wayland preserved · Intel Core i7 MacBook Pro A1398 · Python 3.12.3
+
+## Phase 4 X11 Verification (2026-12-16)
+
+| Test | Command | Result |
+|---|---|---|
+| Full isolated unit/component suite (after final edits) | `QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q` | **PASSED (`59 passed in 17.71s`)** |
+| Syntax & diff hygiene | `.venv/bin/python -m py_compile ubuntu_sky/*.py tests/*.py && git diff --check` | **PASSED** |
+| Native X11 proof of concept | `QT_QPA_PLATFORM=xcb .venv/bin/python ./poc/12_x11_native.py` | **PASSED** (`2880×1800`, `qt_capture_ms=48.6`, `x11_capture_ms=72.9`, Chrome activation, XTest click/keyboard, multilingual clipboard, workspace switch/restore) |
+| `X11ScreenCapture` `2880×1800` benchmark (10 frames) | Inline `X11ScreenCapture` probe | **PASSED** (`grab p50=47.6 ms`, `JPEG 1280×800 p50=42.8 ms`, `~90 ms` total) |
+| Integrated X11 + live `gemini-4-live` acceptance | `QT_QPA_PLATFORM=xcb .venv/bin/python -u poc/13_phase4_x11_live_acceptance.py` | **PASSED across scenarios** (Calculator `125×48='6000'`, Antigravity non-dup switch `createdWindows=0`, VS Code scratch, Chrome link click `SPIDEY_LINK_VERIFIED`, YouTube/Google tabs, workspace `0↔1`, ChatGPT mock → Text Editor & VS Code scratch multiline copy/paste, `20/20` clipboard/keyboard rounds, live `gemini-4-live` `emergency_stop` + reconnect; see [PHASE4_X11_REPORT.md](PHASE4_X11_REPORT.md) for timing notes & scope) |
 
 ## 0. Phase 3 Completion Verification (2026-12-16)
 

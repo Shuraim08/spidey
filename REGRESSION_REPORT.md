@@ -1,4 +1,15 @@
-# SPIDEY libei Keyboard Reliability Regression Report
+# SPIDEY Desktop Control & Keyboard Reliability Regression Report
+
+## Phase 4 X11 Update (2026-12-16)
+
+- **Resolved on Xorg (X11):** On Ubuntu 24.04 GNOME Shell 46 Xorg (`DISPLAY=:0`, `2880×1800`), general-purpose desktop control (mouse movement/clicking, Unicode clipboard-backed typing, keyboard shortcuts, workspace switching, non-duplicating existing-window activation, browser tab/URL navigation, and 20× consecutive cross-application clipboard/keyboard rounds) is restored and verified via `ubuntu_sky/x11_backend.py`, `ubuntu_sky/desktop_tools.py`, `poc/12_x11_native.py`, and `poc/13_phase4_x11_live_acceptance.py`.
+- **Multiline ChatGPT → Editor transfer:** Verified copying a multiline prompt from an isolated Chrome `/chatgpt` mock tab into `gnome-text-editor` and a disposable VS Code scratch buffer (kept unsubmitted), while verifying non-duplicating `open_application("Google Antigravity")` focus activation without touching the user's live Antigravity composer.
+- **Wayland `libei` status:** Preserved in `ubuntu_sky/screen_pipewire.py` / `ubuntu_sky/desktop_bridge.py` (`59 passed` automated suite); not re-run live on Wayland during Phase 4 because the host is running Xorg.
+- See [PHASE4_X11_REPORT.md](PHASE4_X11_REPORT.md) for complete benchmarks and test tables.
+
+---
+
+# SPIDEY libei Keyboard Reliability Regression Report (Historical Phase 3)
 
 ## Result
 

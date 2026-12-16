@@ -357,8 +357,19 @@ class DesktopActionExecutor:
             if tok.is_cancelled() or self.cancel_event.is_set():
                 fut.set_result({"status": "interrupted", "requestId": tok.request_id})
                 return fut
+            def _run_read() -> None:
+                try:
+                    res = self.execute(name, args, token=tok, scope=scope)
+                except Exception as exc:
+                    res = {"status": "failed", "message": str(exc), "requestId": tok.request_id}
+                if not fut.done():
+                    try:
+                        fut.set_result(res)
+                    except concurrent.futures.InvalidStateError:
+                        pass
+
             threading.Thread(
-                target=lambda: fut.set_result(self.execute(name, args, token=tok, scope=scope)),
+                target=_run_read,
                 daemon=True,
                 name=f"spidey-read-{name}",
             ).start()
@@ -656,7 +667,7 @@ class DesktopActionExecutor:
                 if not self.allow_desktop_control:
                     return {"status": "denied", "message": "Desktop control is disabled."}
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status="attempted", target_ref=app_name)
-                if self.bridge.desktop_connected:
+                if self.bridge.desktop_connected or self.router.native_desktop is not None:
                     res = self.router.open_application(app_name, workspace_number=args.get("workspace"), token=tok)
                 else:
                     # Strictly allowlisted launch without arbitrary executables
@@ -963,14 +974,26 @@ class DesktopActionExecutor:
                 )
 
             if name == "open_browser_tab":
-                ctrl = self._require_input(tok)
-                ctrl.hotkey(["ctrl", "t"])
-                time.sleep(0.25)
                 url = str(args.get("url", "")).strip()
                 if url:
                     parsed = urlparse(url)
                     if parsed.scheme not in ("http", "https") or not parsed.netloc:
                         return {"status": "error", "message": "Only http:// and https:// URLs are allowed."}
+                if self.router is not None:
+                    snap = self.router._fresh_snapshot(tok)[0] if hasattr(self.router, "_fresh_snapshot") else None
+                    if snap is not None:
+                        focused = snap.window_by_id(snap.focus) if snap.focus else None
+                        is_browser = bool(focused and any(b in ((focused.app_id or "") + " " + focused.wm_class).lower() for b in ("chrome", "chromium", "firefox")))
+                        if not is_browser:
+                            sw = self.router.switch_to_application(app_query="chrome", turn_id=tok.turn_id, token=tok)
+                            if sw.get("status") not in ("verified", "already_active"):
+                                if url:
+                                    return self._execute_locked("open_url", {"url": url}, tok, task_id=task_id, step_index=step_index, effective_scope=effective_scope)
+                                return sw
+                ctrl = self._require_input(tok)
+                ctrl.hotkey(["ctrl", "t"])
+                time.sleep(0.25)
+                if url:
                     ctrl.hotkey(["ctrl", "l"])
                     ctrl.type_text(url, char_delay=sp["char_delay"], cancel_event=tok)
                     ctrl.press_key("enter")
