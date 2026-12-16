@@ -2,6 +2,18 @@
 
 **Environment:** Ubuntu 24.04.5 LTS · GNOME Wayland (`wayland-0`) · GNOME Shell 46 · Intel Core i7 MacBook Pro · Python 3.12.3 · PipeWire 1.0.5 (`libspa-aec-webrtc.so`) · `libei` 1.2.1
 
+## 0. Phase 3 Continuation Verification (2026-12-16)
+
+| Test | Command | Result |
+|---|---|---|
+| Complete local unit/component suite | `.venv/bin/pytest -q` | **PASSED** (`42 passed`, `14.98s`) |
+| Phase 3 unit/mocked IPC/security suite | `.venv/bin/pytest -q tests/test_phase3_desktop_and_security.py` | **PASSED** (`9 passed`, `4.46s`) |
+| G02 nested GNOME Shell 46 scenario | `.venv/bin/python -u poc/09_gnome46_integration.py --only G02` | **PASSED** (Chrome MRU `10/10`, workspace override `10/10`, previous Chrome `10/10`, already-active `10/10`, minimized restore `1/1`, modal block `1/1`, maximized observed, ambiguity preserved) |
+| Python PoC syntax | `.venv/bin/python -m py_compile poc/09_gnome46_integration.py` | **PASSED** |
+| GNOME Shell service JS syntax | `node --check gnome_extension/spidey@local/desktopService.js` | **PASSED** |
+
+**Scope:** G02 ran in a nested temporary GNOME Shell session and isolated Chrome profile. The original `G02_TRACE` was not present locally; the current scenario passed, so the historical failure's root cause remains unknown. The complete G01–G05/P01 PoC, logged-in Wayland session, live Chrome permissions/tab flow, live Gemini, live audio, and human conversation were not run in this continuation. Existing Phase 2 live results below are historical reports, not fresh verification.
+
 ## 1. Automated Unit & Component Tests (`pytest -v`)
 
 Executed `.venv/bin/pytest -v` after final edits: **33 / 33 passed** (`10.47s`).

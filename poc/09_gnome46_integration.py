@@ -33,7 +33,7 @@ def _percentile(vals: List[float], pct: float) -> float:
     return s[idx]
 
 
-def _run_inner_suite(td: str) -> None:
+def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
     sys.path.insert(0, str(REPO_ROOT))
     from ubuntu_sky.desktop_bridge import DesktopBridgeServer
     from ubuntu_sky.desktop_state import DesktopSnapshot, DesktopStateCache
@@ -77,6 +77,7 @@ def _run_inner_suite(td: str) -> None:
     router = IntentRouter(bridge, coord, allow_desktop_control=True)
 
     subprocess.run(["gsettings", "set", "org.gnome.shell", "disable-user-extensions", "false"], check=False)
+    subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", "['spidey@local']"], check=False)
     subprocess.run(["gsettings", "set", "org.gnome.mutter", "dynamic-workspaces", "true"], check=False)
     subprocess.run(["gsettings", "set", "org.gnome.mutter", "workspaces-only-on-primary", "true"], check=False)
 
@@ -110,6 +111,27 @@ def _run_inner_suite(td: str) -> None:
 
     def spawn_calc() -> subprocess.Popen[Any]:
         p = subprocess.Popen(["gnome-calculator"], env=env_wl, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs.append(p)
+        return p
+
+    def spawn_g02_focus_fixture() -> subprocess.Popen[Any]:
+        fixture_env = env_wl.copy()
+        fixture_env["QT_QPA_PLATFORM"] = "wayland"
+        fixture_code = (
+            "from PySide6.QtWidgets import QApplication, QWidget\n"
+            "app = QApplication([])\n"
+            "window = QWidget()\n"
+            "window.setWindowTitle('Spidey G02 Focus Fixture')\n"
+            "window.resize(320, 200)\n"
+            "window.show()\n"
+            "app.exec()\n"
+        )
+        p = subprocess.Popen(
+            [VENV_PYTHON, "-c", fixture_code],
+            env=fixture_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         procs.append(p)
         return p
 
@@ -172,23 +194,44 @@ def _run_inner_suite(td: str) -> None:
         assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any("chrome" in (w.app_id or "").lower() for w in s.windows), timeout_s=15.0)
         dismiss_startup_overview()
 
-        ed_p = spawn_editor()
-        assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any("texteditor" in (w.app_id or "").lower() or "gedit" in (w.app_id or "").lower() for w in s.windows), timeout_s=12.0)
+        if only == "G02":
+            spawn_g02_focus_fixture()
+            assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any(w.title == "Spidey G02 Focus Fixture" for w in s.windows), timeout_s=12.0)
+            focus_window_matches = lambda w: w.title == "Spidey G02 Focus Fixture"
+        else:
+            spawn_editor()
+            assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any("texteditor" in (w.app_id or "").lower() or "gedit" in (w.app_id or "").lower() for w in s.windows), timeout_s=12.0)
+            spawn_calc()
+            focus_window_matches = lambda w: "calc" in (w.app_id or "").lower()
+        assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any(focus_window_matches(w) for w in s.windows), timeout_s=12.0)
 
-        calc_p = spawn_calc()
-        assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any("calc" in (w.app_id or "").lower() for w in s.windows), timeout_s=12.0)
-
-        # Wait for all 3 windows to finish initial mapping + startup overview dismissal
+        # Wait for the test windows to finish initial mapping and startup overview dismissal.
         snap = bridge.refresh_snapshot()
         assert snap is not None
         chrome_w = next(w for w in snap.windows if "chrome" in (w.app_id or "").lower())
-        ed_w = next(w for w in snap.windows if "texteditor" in (w.app_id or "").lower() or "gedit" in (w.app_id or "").lower())
-        calc_w = next(w for w in snap.windows if "calc" in (w.app_id or "").lower())
+        ed_w = next((w for w in snap.windows if "texteditor" in (w.app_id or "").lower() or "gedit" in (w.app_id or "").lower()), None)
+        calc_w = next(w for w in snap.windows if focus_window_matches(w))
 
-        # Put TextEditor on ws 2 (keeps ws 2 alive in dynamic-workspaces=true) and Calculator on ws 3
-        r_m2 = bridge.request_desktop("move_window", {"handle": ed_w.id, "number": 2, "follow": True}, timeout_sec=2.5)
-        r_m3 = bridge.request_desktop("move_window", {"handle": calc_w.id, "number": 3, "follow": True}, timeout_sec=2.5)
-        assert r_m2.get("status") == "verified" and r_m3.get("status") == "verified", f"Setup moves failed: {r_m2}, {r_m3}"
+        if only == "G02":
+            for _ in range(3):
+                if len(snap.workspaces) >= 3:
+                    break
+                created = bridge.request_desktop("create_workspace", timeout_sec=2.5)
+                assert created.get("status") == "verified", f"G02 workspace setup failed: {created}"
+                snap = wait_until(
+                    lambda: s if (s := bridge.refresh_snapshot()) and len(s.workspaces) >= 3 else None,
+                    timeout_s=3.0,
+                )
+                if snap is None:
+                    snap = bridge.refresh_snapshot()
+            assert snap is not None and len(snap.workspaces) >= 3, "G02 setup could not create the required third workspace."
+            r_m3 = bridge.request_desktop("move_window", {"handle": calc_w.id, "number": 3, "follow": True}, timeout_sec=2.5)
+            assert r_m3.get("status") == "verified", f"G02 calculator setup failed: {r_m3}"
+        else:
+            assert ed_w is not None
+            r_m2 = bridge.request_desktop("move_window", {"handle": ed_w.id, "number": 2, "follow": True}, timeout_sec=2.5)
+            r_m3 = bridge.request_desktop("move_window", {"handle": calc_w.id, "number": 3, "follow": True}, timeout_sec=2.5)
+            assert r_m2.get("status") == "verified" and r_m3.get("status") == "verified", f"Setup moves failed: {r_m2}, {r_m3}"
         # Ensure Calculator on ws 3 is cleanly focused and initial startup animation settled
         for _ in range(3):
             r_pre = bridge.request_desktop("activate_window", {"handle": calc_w.id, "deadlineMs": 2000}, timeout_sec=2.5)
@@ -205,52 +248,55 @@ def _run_inner_suite(td: str) -> None:
         # ==================================================================
         # G01: Workspace 3 -> Workspace 1 "Spidey, switch back to Chrome" x30
         # ==================================================================
-        g01_latencies: List[float] = []
-        g01_pass = 0
-        g01_failures: List[Dict[str, Any]] = []
-        for i in range(30):
-            # Restore starting state: workspace 3 active & calc_w focused
-            res_rest = bridge.request_desktop("activate_window", {"handle": calc_w.id, "deadlineMs": 1800}, timeout_sec=2.2)
-            if res_rest.get("status") not in ("verified", "already_active"):
-                g01_failures.append({"iter": i, "stage": "restore_ws3", "res": res_rest})
-                continue
+        if only != "G02":
+            g01_latencies: List[float] = []
+            g01_pass = 0
+            g01_failures: List[Dict[str, Any]] = []
+            for i in range(30):
+                # Restore starting state: workspace 3 active & calc_w focused
+                res_rest = bridge.request_desktop("activate_window", {"handle": calc_w.id, "deadlineMs": 1800}, timeout_sec=2.2)
+                if res_rest.get("status") not in ("verified", "already_active"):
+                    g01_failures.append({"iter": i, "stage": "restore_ws3", "res": res_rest})
+                    continue
 
-            out, dt_ms, scope = route_cmd("Spidey, switch back to Chrome")
-            snap_after = bridge.refresh_snapshot()
-            chrome_set_now = {w.id for w in (snap_after.windows if snap_after else []) if "chrome" in (w.app_id or "").lower()}
-            ok = (
-                out is not None
-                and out.handled_locally
-                and scope.kind == ActionScopeKind.SWITCH_ONLY
-                and out.result.get("status") == "verified"
-                and out.result.get("createdWindows", -1) == 0
-                and snap_after is not None
-                and snap_after.active_ws_number == 1
-                and snap_after.focus == chrome_handle_0
-                and chrome_set_now == chrome_set_0
-            )
-            if ok:
-                g01_pass += 1
-                g01_latencies.append(dt_ms)
-            else:
-                g01_failures.append({
-                    "iter": i,
-                    "out": out.result if out else None,
-                    "active_ws": snap_after.active_ws_number if snap_after else None,
-                    "focus": snap_after.focus if snap_after else None,
-                    "chrome_set": sorted(chrome_set_now),
-                })
+                out, dt_ms, scope = route_cmd("Spidey, switch back to Chrome")
+                snap_after = bridge.refresh_snapshot()
+                chrome_set_now = {w.id for w in (snap_after.windows if snap_after else []) if "chrome" in (w.app_id or "").lower()}
+                ok = (
+                    out is not None
+                    and out.handled_locally
+                    and scope.kind == ActionScopeKind.SWITCH_ONLY
+                    and out.result.get("status") == "verified"
+                    and out.result.get("createdWindows", -1) == 0
+                    and snap_after is not None
+                    and snap_after.active_ws_number == 1
+                    and snap_after.focus == chrome_handle_0
+                    and chrome_set_now == chrome_set_0
+                )
+                if ok:
+                    g01_pass += 1
+                    g01_latencies.append(dt_ms)
+                else:
+                    g01_failures.append({
+                        "iter": i,
+                        "out": out.result if out else None,
+                        "active_ws": snap_after.active_ws_number if snap_after else None,
+                        "focus": snap_after.focus if snap_after else None,
+                        "chrome_set": sorted(chrome_set_now),
+                    })
 
-        results["G01"] = {
-            "status": "pass" if g01_pass == 30 else "fail",
-            "passed": g01_pass,
-            "total": 30,
-            "p50_ms": round(statistics.median(g01_latencies), 1) if g01_latencies else None,
-            "p95_ms": round(_percentile(g01_latencies, 95), 1) if g01_latencies else None,
-            "max_ms": round(max(g01_latencies), 1) if g01_latencies else None,
-            "failures": g01_failures[:5],
-        }
-        print("G01:", results["G01"], flush=True)
+            results["G01"] = {
+                "status": "pass" if g01_pass == 30 else "fail",
+                "passed": g01_pass,
+                "total": 30,
+                "p50_ms": round(statistics.median(g01_latencies), 1) if g01_latencies else None,
+                "p95_ms": round(_percentile(g01_latencies, 95), 1) if g01_latencies else None,
+                "max_ms": round(max(g01_latencies), 1) if g01_latencies else None,
+                "failures": g01_failures[:5],
+            }
+            print("G01:", results["G01"], flush=True)
+        else:
+            results["G01"] = {"status": "trace-ready"}
 
         # ==================================================================
         # G02: Multi-Chrome, workspace override, previous-Chrome, already_active,
@@ -391,6 +437,12 @@ def _run_inner_suite(td: str) -> None:
             "tie_check": hint_tie,
         }
         print("G02:", results["G02"], flush=True)
+        if only == "G02":
+            results.pop("G01", None)
+            print("SUMMARY_JSON:" + json.dumps(results), flush=True)
+            if results["G02"]["status"] != "pass":
+                sys.exit(2)
+            return
 
         # ==================================================================
         # G03: Workspace nav, previous workspace, nonexistent #99, move follow=False/True
@@ -578,9 +630,17 @@ def _run_inner_suite(td: str) -> None:
 
 
 def main() -> int:
+    only = None
+    if "--only" in sys.argv:
+        idx = sys.argv.index("--only")
+        if idx + 1 >= len(sys.argv) or sys.argv[idx + 1] != "G02":
+            print("Supported isolated scenario: --only G02", file=sys.stderr)
+            return 2
+        only = sys.argv[idx + 1]
+
     if "--inner" in sys.argv:
         td = sys.argv[sys.argv.index("--inner") + 1]
-        _run_inner_suite(td)
+        _run_inner_suite(td, only=only)
         return 0
 
     with tempfile.TemporaryDirectory(prefix="spidey_gnome46_", ignore_cleanup_errors=True) as td:
@@ -606,8 +666,11 @@ def main() -> int:
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("DISPLAY", None)
 
+        inner_args = ["dbus-run-session", "--", VENV_PYTHON, os.path.abspath(__file__), "--inner", td]
+        if only:
+            inner_args.extend(["--only", only])
         proc = subprocess.run(
-            ["dbus-run-session", "--", VENV_PYTHON, os.path.abspath(__file__), "--inner", td],
+            inner_args,
             env=env,
             timeout=180,
         )

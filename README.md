@@ -18,6 +18,7 @@ Native Ubuntu 24.04 GNOME Wayland AI desktop assistant powered by **Gemini Live 
 - **SPIDEY Identity, Royal Liquid Glass & Zero-Quota Wake Word**:
   - Custom SPIDEY spider emblem integrated into the 9-state audio-reactive energy core across **Horizontal Pill**, **Picture-in-Picture** (~200×200), **Mini Floating Orb** (72×72), and **Expanded Drawer**.
   - English, Hindi, and Urdu support (`Puck` default voice), offline Vosk `"Spidey"` wake word, GNOME custom shortcut (`Ctrl+Alt+Space`), and GNOME Keyring credential storage.
+- **Phase 3 structured desktop control**: Uses the GNOME Shell/Mutter service and authenticated local IPC for existing-window selection, focus history, dynamic workspaces, minimized-window restoration, and explicit new-window actions. The optional [Chrome tab bridge](chrome_extension/README.md) is read-scoped and permission-gated.
 
 ## Quick Start
 
@@ -31,10 +32,11 @@ Native Ubuntu 24.04 GNOME Wayland AI desktop assistant powered by **Gemini Live 
 
 ## Verification
 
-- Automated tests: `.venv/bin/pytest -v` (**33 / 33 passed**).
+- Automated tests: `.venv/bin/pytest -q` (**42 passed** in the current continuation).
+- Isolated G02 desktop acceptance: `.venv/bin/python -u poc/09_gnome46_integration.py --only G02` (nested GNOME Shell 46; see [PHASE3_REPORT.md](PHASE3_REPORT.md)).
 - Live PipeWire WebRTC AEC + VAD check: `.venv/bin/python poc/07_audio_aec_vad.py`.
 - Live `gemini-4-live` multi-turn Phase 2 E2E suite: `.venv/bin/python -u poc/08_live_gemini_e2e.py`.
-- See [TEST_REPORT.md](TEST_REPORT.md) and [CHANGELOG.md](CHANGELOG.md) for detailed metrics and honest scope notes.
+- See [TEST_REPORT.md](TEST_REPORT.md), [CHANGELOG.md](CHANGELOG.md), [PHASE3_HANDOVER.md](PHASE3_HANDOVER.md), and [PHASE3_REPORT.md](PHASE3_REPORT.md) for detailed status and limitations. The live Gemini and audio checks above are documented historical checks, not rerun in this continuation.
 
 ## Screenshots
 

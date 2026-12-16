@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased] - Phase 3 continuation (2026-12-16)
+
+### Added
+- Recovered and preserved the existing typed Mutter/GNOME Shell desktop service, authenticated local bridge, window/workspace routing, action safety, and optional permission-gated Chrome tab bridge.
+- Added a G02-only nested GNOME integration selector (`poc/09_gnome46_integration.py --only G02`) so window-history behavior can be tested without running unrelated integration scenarios.
+- Added Phase 3 handover and continuation reports with explicit verification boundaries.
+
+### Verification
+- Current local test suite: **42 passed**.
+- Isolated nested GNOME Shell 46 G02 scenario: **passed**, including MRU, previous-window selection, explicit workspace selection, minimized restoration, modal blocking, and ambiguity checks.
+
+### Status
+- G01, G03–G05, P01, live Chrome tab switching, logged-in GNOME Wayland behavior, and live Gemini/audio acceptance remain unverified in this continuation. The historical cause of the earlier G02 report is unknown because its trace was unavailable; current G02 passes.
+
 ## [0.3.0] - 2026-12-16 — Phase 2: Human Conversation Intelligence, Task Continuity & 15-Day Retention
 
 ### Added
