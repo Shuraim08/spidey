@@ -1,18 +1,26 @@
 # Changelog
 
-## [Unreleased] - Phase 3 continuation (2026-12-16)
+## [Unreleased] - Phase 3 completion & verification (2026-12-16)
+
+### Fixed
+- Fixed multi-profile Chrome tab reference collision in `ubuntu_sky/desktop_bridge.py` (`BrowserTabInfo.ref` now keys by `profile_id` instead of `profile_alias`).
+- Fixed `ubuntu_sky/browser_host.py` NMH detection/install/uninstall helpers to honor `XDG_CONFIG_HOME` rather than hard-coding `~/.config`.
+- Backed up and synchronized the installed `~/.local/share/gnome-shell/extensions/spidey@local/` extension with repository source (matching SHA-256 checksums, including the `_serviceActionDepth` transition hold in `desktopService.js`).
 
 ### Added
-- Recovered and preserved the existing typed Mutter/GNOME Shell desktop service, authenticated local bridge, window/workspace routing, action safety, and optional permission-gated Chrome tab bridge.
-- Added a G02-only nested GNOME integration selector (`poc/09_gnome46_integration.py --only G02`) so window-history behavior can be tested without running unrelated integration scenarios.
-- Added Phase 3 handover and continuation reports with explicit verification boundaries.
+- `poc/10_browser_bridge_e2e.py`: real `bin/spidey-browser-host` stdio + `browser.sock` + GNOME Shell 46 + isolated Chrome E2E suite (`B01–B02`).
+- `poc/11_phase3_live_gemini.py`: quota-conscious live `gemini-4-live` and `local_only_mode` probe (`L01`, `P04`).
 
 ### Verification
-- Current local test suite: **42 passed**.
-- Isolated nested GNOME Shell 46 G02 scenario: **passed**, including MRU, previous-window selection, explicit workspace selection, minimized restoration, modal blocking, and ambiguity checks.
+- Isolated `.venv/bin/pytest -v`: **42 passed**.
+- Nested GNOME Shell 46: `G01` (`30/30`, `p95=191.9ms`), `G02` (Copilot run, same `desktopService.js`), `G03` (`10/10`), `G04`, `G05` (`10/10` reloads / `11` epochs), and `P01` **all passed**.
+- Browser bridge E2E: `B01` (`20/20`, `p95=10.7ms`) and `B02` **passed** (MV3 worker mocked; Chrome `159.0.8154.58` blocks `--load-extension`).
+- Live PipeWire WebRTC AEC (`poc/07`) and live `gemini-4-live` (`poc/11`): **passed** (`TTFA` 407 ms / 439 ms, `0` false barge-ins on synthetic fan noise, live `emergency_stop` `6.17ms`, `local_only_mode` blocked cloud connection).
 
-### Status
-- G01, G03–G05, P01, live Chrome tab switching, logged-in GNOME Wayland behavior, and live Gemini/audio acceptance remain unverified in this continuation. The historical cause of the earlier G02 report is unknown because its trace was unavailable; current G02 passes.
+### Remaining
+- Log out/in once so the active GNOME Shell 46 loads the synced `desktopService.js`.
+- Load `chrome_extension/` manually via `chrome://extensions` Developer mode for personal-profile tab switching.
+- Human microphone tests (`H01–H02`), interactive chart steering (`P02`), and extended 1 FPS live screen-share profiling remain pending user-session runs.
 
 ## [0.3.0] - 2026-12-16 — Phase 2: Human Conversation Intelligence, Task Continuity & 15-Day Retention
 

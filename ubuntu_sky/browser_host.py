@@ -21,7 +21,7 @@ HOST_BIN_PATH = Path(__file__).resolve().parent.parent / "bin" / "spidey-browser
 
 def detect_chrome_nmh_dirs() -> List[Path]:
     """Detects per-user Google Chrome / Chromium NativeMessagingHosts directories."""
-    cfg = Path.home() / ".config"
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     candidates = [
         cfg / "google-chrome" / "NativeMessagingHosts",
         cfg / "chromium" / "NativeMessagingHosts",
@@ -46,7 +46,8 @@ def install_native_messaging_host(extension_id: str) -> List[Path]:
     manifest = build_nmh_manifest(extension_id)
     dirs = detect_chrome_nmh_dirs()
     if not dirs:
-        dirs = [Path.home() / ".config" / "google-chrome" / "NativeMessagingHosts"]
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        dirs = [cfg / "google-chrome" / "NativeMessagingHosts"]
     written: List[Path] = []
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
@@ -59,9 +60,10 @@ def install_native_messaging_host(extension_id: str) -> List[Path]:
 
 def uninstall_native_messaging_host() -> List[Path]:
     removed: List[Path] = []
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     for d in (
-        Path.home() / ".config" / "google-chrome" / "NativeMessagingHosts",
-        Path.home() / ".config" / "chromium" / "NativeMessagingHosts",
+        cfg / "google-chrome" / "NativeMessagingHosts",
+        cfg / "chromium" / "NativeMessagingHosts",
     ):
         p = d / f"{HOST_NAME}.json"
         if p.exists():

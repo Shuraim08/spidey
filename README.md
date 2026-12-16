@@ -32,11 +32,13 @@ Native Ubuntu 24.04 GNOME Wayland AI desktop assistant powered by **Gemini Live 
 
 ## Verification
 
-- Automated tests: `.venv/bin/pytest -q` (**42 passed** in the current continuation).
-- Isolated G02 desktop acceptance: `.venv/bin/python -u poc/09_gnome46_integration.py --only G02` (nested GNOME Shell 46; see [PHASE3_REPORT.md](PHASE3_REPORT.md)).
+- Automated tests (isolated XDG): `QT_QPA_PLATFORM=offscreen .venv/bin/pytest -v` (**42 passed**).
+- Nested GNOME Shell 46 desktop integration (`G01–G05`, `P01`): `.venv/bin/python -u poc/09_gnome46_integration.py --skip G02` (and `--only G02` verified against identical `desktopService.js`).
+- Browser Native Messaging host & tab bridge (`B01–B02`, MV3 worker mocked due to Chrome 159 blocking `--load-extension`): `.venv/bin/python -u poc/10_browser_bridge_e2e.py`.
 - Live PipeWire WebRTC AEC + VAD check: `.venv/bin/python poc/07_audio_aec_vad.py`.
-- Live `gemini-4-live` multi-turn Phase 2 E2E suite: `.venv/bin/python -u poc/08_live_gemini_e2e.py`.
-- See [TEST_REPORT.md](TEST_REPORT.md), [CHANGELOG.md](CHANGELOG.md), [PHASE3_HANDOVER.md](PHASE3_HANDOVER.md), and [PHASE3_REPORT.md](PHASE3_REPORT.md) for detailed status and limitations. The live Gemini and audio checks above are documented historical checks, not rerun in this continuation.
+- Quota-conscious live `gemini-4-live` & `local_only_mode` check (`L01`, `P04`): `.venv/bin/python -u poc/11_phase3_live_gemini.py`.
+- Full Phase 2 lecture/restart live E2E suite: `.venv/bin/python -u poc/08_live_gemini_e2e.py` (historical Phase 2 run).
+- See [TEST_REPORT.md](TEST_REPORT.md), [CHANGELOG.md](CHANGELOG.md), [PHASE3_HANDOVER.md](PHASE3_HANDOVER.md), and [PHASE3_REPORT.md](PHASE3_REPORT.md) for detailed results, manual Chrome extension steps, and remaining user-session checks (`H01–H02`, `P02`).
 
 ## Screenshots
 

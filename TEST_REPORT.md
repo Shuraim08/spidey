@@ -2,17 +2,20 @@
 
 **Environment:** Ubuntu 24.04.5 LTS · GNOME Wayland (`wayland-0`) · GNOME Shell 46 · Intel Core i7 MacBook Pro · Python 3.12.3 · PipeWire 1.0.5 (`libspa-aec-webrtc.so`) · `libei` 1.2.1
 
-## 0. Phase 3 Continuation Verification (2026-12-16)
+## 0. Phase 3 Completion Verification (2026-12-16)
 
 | Test | Command | Result |
 |---|---|---|
-| Complete local unit/component suite | `.venv/bin/pytest -q` | **PASSED** (`42 passed`, `14.98s`) |
-| Phase 3 unit/mocked IPC/security suite | `.venv/bin/pytest -q tests/test_phase3_desktop_and_security.py` | **PASSED** (`9 passed`, `4.46s`) |
-| G02 nested GNOME Shell 46 scenario | `.venv/bin/python -u poc/09_gnome46_integration.py --only G02` | **PASSED** (Chrome MRU `10/10`, workspace override `10/10`, previous Chrome `10/10`, already-active `10/10`, minimized restore `1/1`, modal block `1/1`, maximized observed, ambiguity preserved) |
-| Python PoC syntax | `.venv/bin/python -m py_compile poc/09_gnome46_integration.py` | **PASSED** |
-| GNOME Shell service JS syntax | `node --check gnome_extension/spidey@local/desktopService.js` | **PASSED** |
+| Complete local unit/component suite (isolated XDG) | `QT_QPA_PLATFORM=offscreen .venv/bin/pytest -v` | **PASSED** (`42 passed in 17.49s`) |
+| Nested GNOME Shell 46 `G01, G03, G04, G05, P01` | `.venv/bin/python -u poc/09_gnome46_integration.py --skip G02` | **PASSED** (`G01` 30/30 `p50=127.9ms` `p95=191.9ms` `max=201.2ms`; `G03` 10/10 cycles; `G04` closed-zero-launch / open=1 / repeat=`already_active` / new_window=2; `P01` non-reactive overlay zero focus theft; `G05` 10/10 reloads, 11 epochs, stale rejected, offline switch verified) |
+| Nested GNOME Shell 46 `G02` (Copilot run, same `desktopService.js`) | `.venv/bin/python -u poc/09_gnome46_integration.py --only G02` | **PASSED** (MRU `10/10`, workspace override `10/10`, previous Chrome `10/10`, already-active `10/10`, minimized restore `1/1`, modal block `1/1`, maximized observed, tie `ambiguous`) |
+| Browser Native Messaging host & tab bridge (`B01–B02`) | `.venv/bin/python -u poc/10_browser_bridge_e2e.py` | **PASSED (scoped)** (`B01` 20/20 `p50=8.5ms` `p95=10.7ms` `max=12.5ms` `createdWindows=0`; `B02` NMH isolated, lookalike & incognito excluded, multi-profile refs distinct, tab replacement `42→99`, disconnect honest fallback, reconnect verified; MV3 worker mocked because Chrome `159.0.8154.58` blocks `--load-extension`) |
+| Live PipeWire WebRTC AEC + client VAD | `.venv/bin/python poc/07_audio_aec_vad.py` | **PASSED** (`aec=True`, `90` 20 ms frames during playback, `false_barge_ins=0`, `adaptive_noise_floor=0.00150`) |
+| Live `gemini-4-live` + `local_only_mode` (`L01`, `P04`) | `.venv/bin/python -u poc/11_phase3_live_gemini.py` | **PASSED (synthetic audio + live API)** (`local_only_mode` blocked cloud connection; `aec=True`, `client_vad=True`; EN+fan `TTFA=407ms` `false_barge=0`; HI/UR/EN `TTFA=439ms`; synthetic sustained barge-in flushed; live `emergency_stop` `flush_ms=6.17`; `ERRORS=[]`) |
+| Direct STOP coordinator latency (`P03`) | Inline 30x `GenerationCoordinator.trigger_stop` | **PASSED** (`p50=1.57µs`, `p95=3.14µs`, `max=11.09µs`; baseline RSS `86.0 MB`) |
+| Extension & CLI checksum sync | `diff -rq` + `sha256sum` + `gnome-extensions info spidey@local` | **IDENTICAL / ACTIVE** (`desktopService.js`: `44c421289...`; log out/in needed for active host session to load updated ESM) |
 
-**Scope:** G02 ran in a nested temporary GNOME Shell session and isolated Chrome profile. The original `G02_TRACE` was not present locally; the current scenario passed, so the historical failure's root cause remains unknown. The complete G01–G05/P01 PoC, logged-in Wayland session, live Chrome permissions/tab flow, live Gemini, live audio, and human conversation were not run in this continuation. Existing Phase 2 live results below are historical reports, not fresh verification.
+**Scope & honest gaps:** `H01–H02` (genuine human microphone speech/room noise/takeover) and `P02` (interactive editable chart steering) were **not run** automatically and require live user interaction. Branded Chrome `159.0.8154.58` requires manual unpacked installation of `chrome_extension/`. Extended 1 FPS video profiling during live screen sharing was not run in the headless compositor. Full matrix: [PHASE3_REPORT.md](PHASE3_REPORT.md).
 
 ## 1. Automated Unit & Component Tests (`pytest -v`)
 

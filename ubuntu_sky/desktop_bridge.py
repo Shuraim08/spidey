@@ -98,7 +98,7 @@ class BrowserTabInfo:
 
     @property
     def ref(self) -> str:
-        return f"tab:{self.profile_alias}:{self.window_id}:{self.tab_id}"
+        return f"tab:{self.profile_id}:{self.window_id}:{self.tab_id}"
 
 
 class BrowserBridgeState:
