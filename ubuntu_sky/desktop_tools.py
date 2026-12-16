@@ -678,6 +678,12 @@ class DesktopActionExecutor:
                         subprocess.Popen(["gtk-launch", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                         res = {"status": "dispatched", "launched": target, "message": "Launched allowlisted entry (Shell bridge offline)."}
                 st = res.get("status", "failed")
+                if st in ("verified", "already_active") and self.input_ctrl is not None and self.allow_desktop_control:
+                    try:
+                        lx, ly = self._norm_to_logical(500.0, 480.0)
+                        self.input_ctrl.move_smooth(lx, ly, duration=min(0.22, sp["move_dur"]), cancel_event=tok)
+                    except Exception:
+                        pass
                 life_st = "verified" if st in ("verified", "already_active") else ("dispatched" if st == "dispatched" else st)
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status=life_st, target_ref=app_name, result=res)
                 return res
@@ -1008,9 +1014,20 @@ class DesktopActionExecutor:
                                     return self._execute_locked("open_url", {"url": url}, tok, task_id=task_id, step_index=step_index, effective_scope=effective_scope)
                                 return sw
                 ctrl = self._require_input(tok)
+                # Visibly move pointer toward the browser toolbar/tab strip before opening a new tab
+                try:
+                    lx, ly = self._norm_to_logical(450.0, 95.0)
+                    ctrl.move_smooth(lx, ly, duration=sp["move_dur"], cancel_event=tok)
+                except Exception:
+                    pass
                 ctrl.hotkey(["ctrl", "t"])
                 time.sleep(0.35)
                 if url:
+                    try:
+                        lx_bar, ly_bar = self._norm_to_logical(450.0, 92.0)
+                        ctrl.move_smooth(lx_bar, ly_bar, duration=min(0.18, sp["move_dur"]), cancel_event=tok)
+                    except Exception:
+                        pass
                     ctrl.hotkey(["ctrl", "l"])
                     time.sleep(0.1)
                     ctrl.type_text(url, char_delay=sp["char_delay"], cancel_event=tok)

@@ -908,7 +908,7 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         self.screen_btn.setProperty("class", "CircleBtn")
         self.screen_btn.setCheckable(True)
         self.screen_btn.setChecked(self.cfg.screen_stream_on_start)
-        self.screen_btn.setToolTip("Toggle PipeWire screen sharing")
+        self.screen_btn.setToolTip("Toggle screen sharing")
         self.screen_btn.toggled.connect(self._on_screen_toggled)
         pill_l.addWidget(self.screen_btn)
 

@@ -629,6 +629,10 @@ class DesktopBridgeServer:
             if uid != os.getuid():
                 conn.close()
                 return
+            try:
+                write_framed_json(conn, {"v": PROTOCOL_VERSION, "op": "snapshot", "requestId": "bridge_init_snap"})
+            except Exception:
+                pass
 
             while self._running:
                 msg = read_framed_json(conn)

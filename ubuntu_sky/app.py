@@ -1082,6 +1082,8 @@ class SpideyApp(QtCore.QObject):
 
     @QtCore.Slot(bool)
     def _on_screen_toggled(self, enabled: bool) -> None:
+        self.cfg.screen_stream_on_start = bool(enabled)
+        self.cfg.save()
         if self.live is not None:
             self.live.set_screen_streaming(enabled)
         if not enabled:
@@ -1128,9 +1130,10 @@ class SpideyApp(QtCore.QObject):
 
     @QtCore.Slot(bool)
     def _on_control_toggled(self, enabled: bool) -> None:
+        self.cfg.allow_desktop_control = bool(enabled)
         if self.display_info.kind is DisplayBackendKind.X11 and enabled:
             self.cfg.x11_control_consent = True
-            self.cfg.save()
+        self.cfg.save()
         self.router.allow_desktop_control = enabled
         if self.executor is not None:
             self.executor.allow_desktop_control = enabled

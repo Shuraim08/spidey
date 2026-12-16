@@ -112,6 +112,10 @@ def run_stdio_bridge_loop() -> int:
                 s.connect(str(sock_path))
                 verify_peer_credentials(s)
                 conn_holder["sock"] = s
+                try:
+                    write_chrome_stdout_message({"v": 1, "op": "snapshot", "requestId": "host_init_snap"})
+                except Exception:
+                    pass
                 return s
             except Exception:
                 s.close()
