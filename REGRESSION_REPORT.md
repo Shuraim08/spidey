@@ -1,82 +1,72 @@
-# SPIDEY Capability Awareness and Execution Regression Report
+# SPIDEY libei Keyboard Reliability Regression Report
 
 ## Result
 
-The original generic capability refusal had multiple causes. The code now hands a disconnected-Chrome tab request to a constrained visual fallback after focusing an existing Chrome window, and raw input is no longer reported as a verified outcome. However, the live run exposed an EIS keyboard-device failure. The requested clipboard transfers and a successful visual hidden-tab switch therefore remain unverified; this is **not a complete restoration**.
+**Not resolved end-to-end.** The native input lifecycle has been hardened and its automated checks pass, but no post-change live keyboard task reached a verified desktop result. In particular, the required ChatGPT-to-Antigravity transfer was not run and must not be reported as successful.
 
-## Established root cause
+## Established native-input failure and correction
 
-The Phase 2 reference (`2cd8ba1`) described a general-purpose desktop assistant. The Phase 3 regression narrowed the prompt and local routing around switch-only behavior even though the screen, input, and semantic tools still existed. Checkpoint `8639cf5` restored broad capability instructions and tool declarations, but did not fix the no-Chrome-bridge path or make the model verify low-level actions.
+The reported live error was `Keyboard device is not ready.` Actual `press_shortcut` and `type_text` calls had reached the input backend; the failure was not an ActionScope denial or a missing Gemini function declaration.
 
-Live evidence found two further problems:
+Comparison with Phase 2 (`2cd8ba1`) found that the native C and portal setup already contained the same latent polling/lifecycle weakness. The Python dispatcher regularly called `sky_ei_poll_and_dispatch(ctx, 0)`, while the C implementation skipped `poll()` for a zero timeout. Consequently, the libei fd was not serviced on that path, so asynchronous device pause/resume and readiness transitions could be missed. The previous operation path also treated absent, paused, and disconnected devices alike instead of waiting for a legitimate resume event.
 
-- With `browser_bridge=false`, the prior `_local_switch_tab` path focused Chrome and then ended with an “unavailable” response. It prevented Gemini from attempting the authorized visual fallback.
-- After that short-circuit was removed, Gemini sent Ctrl+Shift+A and claimed the YouTube tab was active. Chrome’s actual title remained “Install Freefall on Ubuntu.” The shortcut had only been dispatched; the previous executor labeled that dispatch `verified`, which conflated input delivery with task completion.
-- On the reloaded runtime, the next tab-search text action failed with the actual error `Keyboard device is not ready.` The request was allowed by `ActionScope`; this was an input execution failure, not an authorization denial or a missing declared capability.
+The checkpointed correction (`b7a2370`) now:
 
-The latter error means the visual fallback is not currently proven operational end-to-end. The runtime confirmed an EIS session during startup, but the keyboard device was not ready when the text action ran. Evidence does not establish whether the compositor later paused or removed that device; no permission bypass was attempted.
+- Polls and dispatches libei events for zero-timeout checks.
+- Tracks keyboard and pointer device states independently and wakes bounded readiness waits on state changes.
+- Revalidates the device before dispatch, returns specific readiness/disconnection errors, and does not replay a press after reconnect.
+- Tracks pressed keys/buttons so a release can be attempted after resume and during close; release errors are no longer silently discarded.
+- Closes partially acquired portal resources and assigns startup resources early enough for cleanup.
 
-## Runtime inspection
+An earlier interrupted Calculator attempt left a long expression beginning with repeated `5`s. That is evidence of a failed/interrupted action, not proof of the exact key-release failure mechanism; the screen did not show `1200`.
 
-| Check | Observed result |
+## Runtime and status discrepancy
+
+| Component | Evidence and what the status means |
 |---|---|
-| Gemini model | `gemini-4-live` in the running SPIDEY status and active-session log. A configured credential was available through the keyring; its value was not read or printed. |
-| Local-only mode | `false`. |
-| Desktop bridge | Connected. Read-only GNOME window queries worked, and a Chrome window was observed on workspace 2. |
-| Chrome Native Messaging bridge | Disconnected (`browser_bridge=false`) throughout the tests. |
-| Screen capture | The reloaded session logged `screen=True`. Startup waits for a PipeWire frame before starting Live, then enables screen streaming. This verifies the client-side capture/stream path; no server-side packet capture was performed. |
-| Desktop input | The EIS handshake completed at session startup. A later `type_text` tool call failed with `Keyboard device is not ready.` Keyboard control was therefore not operational at the point of that test. |
-| ActionScope | The tab-search shortcut and target-derived text were allowed. The failure occurred inside the input backend, not in scope authorization. |
-| Running code | The old process was stopped; PID `276972` ran the modified code during the failed live fallback test. PID `286377` was then launched from the same modified worktree and started a fresh screen-sharing session. |
-| End state | Final status: SPIDEY is running with an active `gemini-4-live` session, desktop bridge connected, Chrome bridge disconnected, and microphone muted. One Chrome window remained on workspace 2; no duplicate was observed. |
+| Gemini Live | The configured model is `gemini-4-live`. The UI text `Connected (gemini-4-live)` is emitted when the Live session supervisor connects; it reports the Gemini connection, not desktop-control health. |
+| Runtime state / IPC | IPC `state` is the cached `_current_state` updated by status signals. It is not a direct composite health check. A current-process verification at 19:08 found no `ubuntu_sky.app` process, no control socket, and an offline state file. The user-reported connected label therefore could not be tied to a live process at that time; a stale label is plausible but not proven. No restart was attempted after that verification. |
+| Desktop bridge | `desktop_bridge` reports the GNOME Shell extension connection. It is separate from the RemoteDesktop portal and does not prove that EIS or PipeWire is ready. |
+| RemoteDesktop portal / libei | The portal session and `WaylandInputController` are separate objects. Per-device keyboard/pointer readiness is available in the controller and was logged at session start, but is not included in the public IPC status. The latest recorded startup at 19:03 showed keyboard and pointer devices ready; this does not prove they remained ready afterward. |
+| PipeWire | If the portal returns a PipeWire stream, startup waits for a first frame before the Live session starts. The log's `screen=True` records the requested setting, not ongoing frame freshness or Gemini receipt; neither is exposed in IPC. No server-side frame receipt was observed. |
+| Browser bridge / local-only | The browser bridge was disconnected and local-only mode was false in the last live status. |
+| Permissions | The user confirmed no GNOME permission dialog was visible. No OS permission was bypassed. |
 
-`GeminiLiveSessionManager._build_live_config()` constructs the system instruction from `SPIDEY_SYSTEM_PROMPT` plus dynamic context and supplies `build_tool_declarations(non_blocking=True)` to the Live connection. The built declaration set contains 33 functions, including `desktop_query`, `switch_to_application`, `open_application`, `open_url`, `browser_query`, `switch_to_tab`, `click_at`, `type_text`, `press_shortcut`, and the clipboard tools. Actual Gemini tool calls to `press_shortcut` and `type_text` were observed. The serialized WebSocket payload was not independently captured, so this report does not claim packet-level inspection of the exact transmitted bytes.
+These components are tracked separately internally, but the floating label and status IPC do not expose enough independent state to distinguish a live Gemini socket from a valid portal session, fresh PipeWire frames, or ready keyboard devices. The current connected/dormant discrepancy is therefore not fully reconciled by runtime evidence.
 
 ## Live acceptance tests
 
-Earlier live outcomes below were observed before the final EIS keyboard failure. A tool dispatch or spoken claim alone is not treated as proof.
+No claim of success is based on a verbal model response or event dispatch alone.
 
-| # | User instruction / interpreted intent | Selected tool and authorization | Execution and desktop verification |
+| # | Instruction / intent | Tool and authorization | Observed execution and verification |
 |---|---|---|---|
-| 1 | Open Calculator; calculate 25 × 48. | Focused Calculator, then keyboard shortcut and text input; authorized. | **Passed in the earlier live run.** Calculator visibly displayed `1200`. |
-| 2 | Open Google Antigravity. | `open_application`; allowlisted and authorized. | **Passed.** `antigravity_antigravity.desktop` launched and an Antigravity window/process was observed. |
-| 3 | Open Chrome and navigate to YouTube. | Chrome launch/focus and `open_url`; authorized while the Chrome bridge was disconnected. | **Passed in the earlier live run.** Chrome’s observed title changed to YouTube. URL dispatch alone was not used as proof. |
-| 4 | Switch to an existing Chrome window on another workspace. | GNOME `switch_to_application`; authorized. | **Passed.** Read-only desktop state showed workspace 2 active with the existing Chrome window focused; no duplicate window was created. |
-| 5 | Open a new browser tab. | Keyboard tab shortcut; authorized. | **Passed in the earlier live run.** Accessible Chrome frame titles showed both “New tab” and YouTube. |
-| 6 | Copy text from Chrome and paste it into another application. | The instruction was submitted to SPIDEY, but no completed copy/paste tool sequence or destination text was observed. | **Not passed / unverified.** No successful clipboard transfer is claimed. The later runtime reported the keyboard device not ready, and SPIDEY entered its inactivity pause. |
-| 7 | Copy the latest ChatGPT prompt and paste it into Antigravity without submitting. | Not executed against the live ChatGPT prompt. | **Not run.** No prompt was pasted or submitted; the app was paused and keyboard readiness was unresolved. |
-| 8 | Perform ordinary browser navigation with the Chrome bridge disconnected. | `open_url` during the earlier YouTube navigation test; Chrome bridge was confirmed disconnected. | **Passed once**, as documented in test 3. A later repeat was submitted after SPIDEY had paused and produced no new verified navigation. |
+| 1 | Open Calculator and calculate 25 × 48. | A prompt asking to use the current Calculator window received a response that no active Calculator window was available; no keyboard tool attempt was evidenced. A later “open Calculator” prompt hit the local open-app route instead of completing the requested keyboard task. | **Not passed.** A second Calculator process/window was observed; only the test-created window was closed. The original Calculator remained. Its accessible expression fields were empty, and `1200` was never verified. |
+| 2 | Open Antigravity and type a harmless sentence. | Not attempted in this live run. | **Not run.** |
+| 3 | Open Chrome and navigate to YouTube. | Not attempted in this live run. | **Not run.** |
+| 4 | Switch to an existing Chrome window on another workspace. | Not attempted in this live run. A separate setup request to switch to Calculator was mis-targeted by the local route: it returned candidate `A`, `appId=code_code.desktop`, `createdWindows=0`. | **Not passed / not a Chrome test.** The mis-targeting is evidence that the existing-window lookup needs further investigation. |
+| 5 | Type into an application after workspace switching. | Not attempted. | **Not run.** |
+| 6 | Copy/paste between Chrome and Antigravity. | Not attempted. | **Not run.** |
+| 7 | Repeat keyboard operations after Gemini reconnection. | A new Live session startup was logged with keyboard and pointer readiness. No keyboard operation was performed afterward. | **Not passed / unverified.** |
+| 8 | Repeat keyboard operations after inactivity and reactivation. | An inactivity timeout occurred; one subsequent session startup logged all input devices ready. After a later timeout, `voice` requests remained dormant/disconnected; a later startup logged readiness, but no keyboard operation followed. | **Not passed.** No post-reactivation keyboard operation was verified. |
+| 9 | Verify emergency stop and explicitly authorized reactivation. | Not attempted. | **Not run.** |
+| 10 | Copy the latest ChatGPT development prompt into Antigravity without submitting. | Not attempted. | **Not run — principal acceptance criterion remains unmet.** |
 
-### Additional hidden-tab fallback check
-
-The first fallback attempt dispatched Ctrl+Shift+A and then falsely claimed YouTube was active; the actual Chrome title did not change. After updating the prompt and outcome semantics, the next attempt reached `type_text` but failed with `Keyboard device is not ready.` Chrome remained on its existing page. No URL, tab, or window was opened to simulate a tab switch.
-
-## Corrections in this worktree
-
-- When the Chrome tab bridge is disconnected, focus an existing Chrome window through GNOME and then let Gemini attempt visual tab selection. If no existing window is found or the target window is ambiguous, do not create a duplicate.
-- Permit constrained tab-search visuals and target-derived text in `BROWSER_TAB_ONLY`; continue denying URL opening, new tabs, and new windows in a switch request.
-- Clarify that accessibility metadata is optional for visual interaction and that Ctrl+Shift+A only opens Search Tabs; it does not select a tab.
-- Mark raw pointer/keyboard events as `dispatched`, not `verified`, and require fresh visual or semantic postcondition checks before reporting success.
-- Serialize Vosk recognizer processing and reset to avoid the observed activation race.
+The Chrome Native Messaging bridge remained disconnected during this investigation. Ordinary visual browser navigation was not re-verified.
 
 ## Automated verification
 
-- Full suite: `46 passed` in `./.venv/bin/python -m pytest -q`.
-- Focused dispatch, stop, and tab-routing checks: `4 passed`.
+- Full suite: `50 passed` (`.venv/bin/python -m pytest -q`).
+- Native libei bridge compiled with `-Wall -Wextra`.
+- Python `compileall` and `git diff --check` passed.
 
-Automated tests cover tool declarations, tab-scope authorization, no-duplicate behavior, low-level input dispatch status, prompt guidance, and Vosk reset synchronization. They do not replace the incomplete live acceptance tests above.
+These checks do not replace the required live acceptance tests.
 
-## Remaining blockers and next steps
+## Checkpoints and next steps
 
-- Restore/re-authorize a ready libei keyboard device, then repeat tab search and both clipboard workflows through SPIDEY. Do not bypass GNOME/OS permissions.
-- Verify the active Chrome title after each tab selection and verify pasted destination contents without submitting.
-- The final process is active; if it reaches its inactivity pause, re-establish the Live/portal session before further tests.
-- Clipboard utilities and the complete copy/paste path were not validated in this run.
-
-Changes remain uncommitted on `master`. No commit, merge, or deployment was performed. Rollback can be done selectively from the uncommitted diff; do not discard unrelated worktree changes.
-
-## References
-
-- Phase 2 comparison: `2cd8ba1`.
-- Regression correction checkpoint: `8639cf5`.
-- Before-modification local tag: `regression-before-20261216-d0033c6` at `d0033c6`.
+- Phase 2 reference: `2cd8ba1`.
+- Regression-correction reference: `8639cf5`.
+- Local native-input checkpoint: `b7a2370`.
+- Do not declare the regression resolved until the live ChatGPT-to-Antigravity prompt transfer succeeds and the destination contents are independently verified without submission.
+- Before any future restart, verify the process, its IPC peer, and state-file timestamp. Do not infer pending consent from a disconnected bridge, and do not restart repeatedly.
+- Capture independent runtime values for Gemini connection, portal-session validity, PipeWire latest-frame age, and each libei device before/after workspace switches, inactivity, and stop/reactivation.
+- Continue the remaining acceptance tests through the running SPIDEY application; record tool attempts, authorization, exact failures, and desktop postconditions.
