@@ -48,11 +48,18 @@ class SkyUiBridge(QtCore.QObject):
 
 
 class ConsentDialog(QtWidgets.QDialog):
-    """Explicit user consent prompt before starting Wayland capture and desktop control."""
+    """Explicit user consent prompt before starting display-server capture and desktop control."""
 
-    def __init__(self, cfg: SkyConfig, palette: ThemePalette, parent: Optional[QtWidgets.QWidget] = None) -> None:
+    def __init__(
+        self,
+        cfg: SkyConfig,
+        palette: ThemePalette,
+        parent: Optional[QtWidgets.QWidget] = None,
+        *,
+        backend_name: str = "wayland",
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("SPIDEY · Consent & Wayland Permissions")
+        self.setWindowTitle("SPIDEY · Consent & Desktop Permissions")
         self.setMinimumWidth(470)
         self.setStyleSheet(build_theme_qss(palette))
 
@@ -63,20 +70,29 @@ class ConsentDialog(QtWidgets.QDialog):
         header.setStyleSheet("font-size: 15px;")
         layout.addWidget(header)
 
-        desc = QtWidgets.QLabel(
-            "SPIDEY runs natively on GNOME Wayland and will request Portal permission for:\n"
-            "• Screen streaming via XDG ScreenCast & PipeWire\n"
-            "• Full-duplex voice via PipeWire WebRTC echo-cancelled microphone & speaker\n"
-            "• Authorized mouse & keyboard control via XDG RemoteDesktop & libei\n\n"
-            "Press the STOP button or Escape at any moment to halt desktop actions immediately.",
-            self,
-        )
+        if backend_name == "x11":
+            description = (
+                "SPIDEY is connected to the X11 display. Screen capture starts only when you enable "
+                "screen sharing; mouse and keyboard automation uses native XTest input.\n"
+                "X11 offers less application isolation than Wayland. Keep desktop control disabled "
+                "unless you want SPIDEY to operate the desktop.\n\n"
+                "Press STOP at any moment to cancel desktop actions and release held input."
+            )
+            input_method = "Allow desktop control using X11 XTest"
+        else:
+            description = (
+                "SPIDEY runs natively on GNOME Wayland and will request Portal permission for:\n"
+                "• Screen streaming via XDG ScreenCast & PipeWire\n"
+                "• Full-duplex voice via PipeWire WebRTC echo-cancelled microphone & speaker\n"
+                "• Authorized mouse & keyboard control via XDG RemoteDesktop & libei\n\n"
+                "Press the STOP button or Escape at any moment to halt desktop actions immediately."
+            )
+            input_method = "Allow autonomous mouse & keyboard desktop control (via libei)"
+        desc = QtWidgets.QLabel(description, self)
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
-        self.chk_control = QtWidgets.QCheckBox(
-            "Allow autonomous mouse & keyboard desktop control (via libei)", self
-        )
+        self.chk_control = QtWidgets.QCheckBox(input_method, self)
         self.chk_control.setChecked(cfg.allow_desktop_control)
         layout.addWidget(self.chk_control)
 

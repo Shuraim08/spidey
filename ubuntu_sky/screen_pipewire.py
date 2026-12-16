@@ -6,25 +6,17 @@ import io
 import os
 import threading
 import time
-from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import gi
 from PIL import Image
 
+from ubuntu_sky.desktop_backend import CapturedFrame
+
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst  # noqa: E402
 
 Gst.init(None)
-
-
-@dataclass
-class CapturedFrame:
-    image: Image.Image
-    width: int
-    height: int
-    timestamp: float
-
 
 class PipeWireScreenCapture:
     """Streams desktop frames from an XDG ScreenCast PipeWire node."""

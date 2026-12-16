@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from ubuntu_sky.desktop_bridge import BrowserBridgeState, BrowserTabInfo, DesktopBridgeServer
+from ubuntu_sky.desktop_backend import DesktopWindowManager
 from ubuntu_sky.desktop_state import (
     APP_ALLOWLIST,
     TERMINAL_DESKTOP_IDS,
@@ -193,17 +194,26 @@ class IntentRouter:
         task_manager: Any = None,
         allow_desktop_control: bool = True,
         allow_browser_bridge: bool = True,
+        native_desktop: Optional[DesktopWindowManager] = None,
     ) -> None:
         self.bridge = bridge
         self.coord = coordinator
         self.task_manager = task_manager
         self.allow_desktop_control = allow_desktop_control
         self.allow_browser_bridge = allow_browser_bridge
+        self.native_desktop = native_desktop
 
     def _fresh_snapshot(self, token: Optional[CancelToken]) -> Tuple[Optional[DesktopSnapshot], Optional[str]]:
-        if not self.bridge.desktop_connected:
+        if self.bridge.desktop_connected:
+            snap = self.bridge.refresh_snapshot(cancel_token=token)
+        elif self.native_desktop is not None:
+            try:
+                snap = self.native_desktop.snapshot()
+            except RuntimeError as exc:
+                return None, str(exc)
+            self.bridge.state.update(snap)
+        else:
             return None, "GNOME Shell desktop service is unavailable."
-        snap = self.bridge.refresh_snapshot(cancel_token=token)
         if snap is None:
             return None, "Could not inspect desktop windows right now."
         if snap.locked:
@@ -421,6 +431,8 @@ class IntentRouter:
         token: Optional[CancelToken],
         allow_reresolve_on_stale: bool = True,
     ) -> Dict[str, Any]:
+        if not self.bridge.desktop_connected and self.native_desktop is not None:
+            return self.native_desktop.activate_window(handle)
         snap = self.bridge.state.get()
         epoch = snap.epoch if snap else ""
         res = self.bridge.request_desktop(
@@ -496,6 +508,8 @@ class IntentRouter:
         if not self.allow_desktop_control:
             return {"status": "denied", "message": "Desktop control is disabled."}
         if not self.bridge.desktop_connected:
+            if self.native_desktop is not None:
+                return self.native_desktop.switch_workspace(int(number))
             return {"status": "unavailable", "message": "Desktop service unavailable."}
         snap = self.bridge.state.get()
         epoch = snap.epoch if snap else ""
@@ -526,6 +540,8 @@ class IntentRouter:
         if not self.allow_desktop_control:
             return {"status": "denied", "message": "Desktop control is disabled."}
         if not self.bridge.desktop_connected:
+            if self.native_desktop is not None:
+                return self.native_desktop.move_window_to_workspace(handle, int(number), follow=follow)
             return {"status": "unavailable", "message": "Desktop service unavailable."}
         snap = self.bridge.state.get()
         epoch = snap.epoch if snap else ""
@@ -580,7 +596,17 @@ class IntentRouter:
             if token and token.is_cancelled():
                 return {"status": "interrupted"}
             time.sleep(0.25)
-            snap2 = self.bridge.refresh_snapshot(cancel_token=token)
+            if self.bridge.desktop_connected:
+                snap2 = self.bridge.refresh_snapshot(cancel_token=token)
+            elif self.native_desktop is not None:
+                try:
+                    snap2 = self.native_desktop.snapshot()
+                except RuntimeError:
+                    snap2 = None
+                if snap2 is not None:
+                    self.bridge.state.update(snap2)
+            else:
+                snap2 = None
             if snap2:
                 new_wins = [
                     w for w in snap2.windows
@@ -590,12 +616,30 @@ class IntentRouter:
                     w0 = new_wins[0]
                     if not w0.focused:
                         time.sleep(0.35)
-                        snap3 = self.bridge.refresh_snapshot(cancel_token=token)
+                        if self.bridge.desktop_connected:
+                            snap3 = self.bridge.refresh_snapshot(cancel_token=token)
+                        elif self.native_desktop is not None:
+                            try:
+                                snap3 = self.native_desktop.snapshot()
+                            except RuntimeError:
+                                snap3 = None
+                            if snap3 is not None:
+                                self.bridge.state.update(snap3)
+                        else:
+                            snap3 = None
                         w_now = snap3.window_by_id(w0.id) if snap3 else None
                         if w_now and not w_now.focused:
                             self.activate_handle_verified(w_now.id, expected_app_id=desktop_id, token=token)
-                            snap3 = self.bridge.refresh_snapshot(cancel_token=token) or snap3
-                            w_now = snap3.window_by_id(w0.id) if snap3 else w_now
+                            if self.bridge.desktop_connected:
+                                snap3 = self.bridge.refresh_snapshot(cancel_token=token) or snap3
+                            elif self.native_desktop is not None:
+                                try:
+                                    snap3 = self.native_desktop.snapshot()
+                                except RuntimeError:
+                                    pass
+                                else:
+                                    self.bridge.state.update(snap3)
+                            w_now = snap3.window_by_id(w0.id) if snap3 else None
                         if w_now:
                             w0 = w_now
                     return {
@@ -620,6 +664,11 @@ class IntentRouter:
         if not self.allow_desktop_control:
             return {"status": "denied", "message": "Desktop control is disabled."}
         if not self.bridge.desktop_connected:
+            if self.native_desktop is not None:
+                return {
+                    "status": "unavailable",
+                    "message": "Creating a new application window requires the GNOME Shell bridge.",
+                }
             return {"status": "unavailable", "message": "Desktop service unavailable."}
         snap = self.bridge.state.get()
         desktop_id = resolve_launchable_desktop_id(app_query)

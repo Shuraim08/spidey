@@ -1,4 +1,4 @@
-"""Safe Wayland desktop action executor, typed semantic tool declarations, and verification gates."""
+"""Backend-neutral desktop action executor, typed tool declarations, and verification gates."""
 
 from __future__ import annotations
 
@@ -13,11 +13,10 @@ from urllib.parse import quote_plus, urlparse
 
 from google.genai import types
 
+from ubuntu_sky.desktop_backend import DesktopInput, ScreenCapture
 from ubuntu_sky.desktop_bridge import DesktopBridgeServer
 from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
-from ubuntu_sky.input_ei import WaylandInputController
 from ubuntu_sky.intent_router import IntentRouter
-from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
 from ubuntu_sky.security import (
     ActionScope,
     ActionScopeKind,
@@ -74,8 +73,8 @@ class DesktopActionExecutor:
 
     def __init__(
         self,
-        input_ctrl: Optional[WaylandInputController],
-        screen_cap: Optional[PipeWireScreenCapture],
+        input_ctrl: Optional[DesktopInput],
+        screen_cap: Optional[ScreenCapture],
         *,
         task_manager: Optional[PersistentTaskManager] = None,
         bridge: Optional[DesktopBridgeServer] = None,
@@ -92,6 +91,9 @@ class DesktopActionExecutor:
         confirm_callback: Optional[Callable[[str, str], bool]] = None,
         on_action: Optional[Callable[..., None]] = None,
         on_frame_refresh: Optional[Callable[[bytes], None]] = None,
+        clipboard_read: Optional[Callable[[], str]] = None,
+        clipboard_write: Optional[Callable[[str], None]] = None,
+        screen_bounds: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
         self.input_ctrl = input_ctrl
         self.screen_cap = screen_cap
@@ -117,6 +119,9 @@ class DesktopActionExecutor:
         self.confirm_callback = confirm_callback
         self.on_action = on_action
         self.on_frame_refresh = on_frame_refresh
+        self.clipboard_read = clipboard_read
+        self.clipboard_write = clipboard_write
+        self.screen_bounds = screen_bounds
 
         self.cancel_event = threading.Event()
         self._exec_lock = threading.Lock()
@@ -160,6 +165,11 @@ class DesktopActionExecutor:
         self.coordinator.trigger_stop(reason)
         self.mutation_queue.cancel_and_drain(reason)
         self.approvals.revoke_all()
+        if self.input_ctrl is not None and hasattr(self.input_ctrl, "release_all"):
+            try:
+                self.input_ctrl.release_all()
+            except Exception:
+                log.exception("Could not release held native desktop input during interruption.")
         if self.task_manager is not None:
             try:
                 self.task_manager.pause_active_task(reason)
@@ -170,6 +180,11 @@ class DesktopActionExecutor:
         """Explicitly re-arms after stop ONLY when initiated by explicit user command/session start."""
         self.cancel_event.clear()
         self.coordinator.clear_stop_explicit()
+        if self.input_ctrl is not None and hasattr(self.input_ctrl, "clear_cancellation"):
+            try:
+                self.input_ctrl.clear_cancellation()
+            except Exception:
+                log.exception("Could not re-arm native input after explicit user activation.")
 
     def _speed(self) -> Dict[str, float]:
         return SPEED_PROFILES.get(self.action_speed, SPEED_PROFILES["balanced"])
@@ -273,14 +288,14 @@ class DesktopActionExecutor:
         )
         return True, rec.approval_id, "ok"
 
-    def _require_input(self, token: CancelToken) -> WaylandInputController:
+    def _require_input(self, token: CancelToken) -> DesktopInput:
         if not self.allow_desktop_control:
             raise PermissionError("Desktop control is disabled by user consent settings.")
         if token.is_cancelled() or self.cancel_event.is_set():
             raise InterruptedError("Action interrupted by stop or superseded generation.")
         if self.input_ctrl is None:
-            raise RuntimeError("Wayland EIS input controller is not connected.")
-        # Check for unexpected physical takeover via pointer divergence when real WaylandInputController provides cursor tuple
+            raise RuntimeError("The active desktop input controller is not connected.")
+        # Check for unexpected physical takeover when the backend exposes cursor coordinates.
         if self._step_cursor is not None:
             pos = getattr(self.input_ctrl, "cursor_position", None)
             if isinstance(pos, tuple) and len(pos) == 2 and isinstance(pos[0], (int, float)) and isinstance(pos[1], (int, float)):
@@ -292,7 +307,7 @@ class DesktopActionExecutor:
     def _norm_to_logical(self, nx: float, ny: float) -> Tuple[float, float]:
         ctrl = self.input_ctrl
         if ctrl is None:
-            raise RuntimeError("Wayland EIS input controller is not connected.")
+            raise RuntimeError("The active desktop input controller is not connected.")
         rx, ry, rw, rh = ctrl.logical_bounds
         clamped_x = max(0.0, min(1000.0, float(nx)))
         clamped_y = max(0.0, min(1000.0, float(ny)))
@@ -413,6 +428,11 @@ class DesktopActionExecutor:
             return {"status": "interrupted", "requestId": tok.request_id}
 
         if name == "read_clipboard":
+            if self.clipboard_read is not None:
+                try:
+                    return {"status": "ok", "text": self.clipboard_read(), "requestId": tok.request_id}
+                except Exception as exc:
+                    return {"status": "unavailable", "message": f"Clipboard read failed: {exc}", "requestId": tok.request_id}
             proc = subprocess.run(
                 ["wl-paste", "--no-newline"],
                 capture_output=True,
@@ -422,7 +442,7 @@ class DesktopActionExecutor:
             if proc.returncode != 0:
                 return {
                     "status": "unavailable",
-                    "message": "Wayland clipboard is unavailable. Use native Ctrl+C and try reading again.",
+                    "message": "System clipboard is unavailable. Use native Ctrl+C and try reading again.",
                     "requestId": tok.request_id,
                 }
             return {
@@ -432,21 +452,35 @@ class DesktopActionExecutor:
             }
 
         if name == "get_screen_info":
-            bounds = self.input_ctrl.logical_bounds if self.input_ctrl else (0, 0, 0, 0)
-            frame = self.screen_cap.get_latest_frame() if self.screen_cap else None
-            self._push_fresh_frame()
+            bounds = (
+                self.input_ctrl.logical_bounds
+                if self.input_ctrl
+                else (self.screen_bounds or (0, 0, 0, 0))
+            )
+            frame = None
+            if self.screen_cap is not None:
+                capture_fresh = getattr(self.screen_cap, "capture_fresh", None)
+                frame = (
+                    capture_fresh(timeout_sec=3.0)
+                    if callable(capture_fresh)
+                    else self.screen_cap.get_latest_frame()
+                )
+                if frame is not None:
+                    self._push_fresh_frame()
             return {
                 "status": "ok",
                 "logical_bounds": list(bounds),
                 "capture_size": [frame.width, frame.height] if frame else None,
+                "cursor_position": list(frame.cursor_position) if frame and frame.cursor_position else None,
+                "screen_sharing": frame is not None,
                 "normalized_coord_system": "0..1000 for both x and y",
                 "requestId": tok.request_id,
             }
 
         if name in ("desktop_query", "find_existing_window", "get_desktop_state"):
-            snap = self.bridge.refresh_snapshot(cancel_token=tok) if self.bridge.desktop_connected else None
+            snap, snapshot_error = self.router._fresh_snapshot(tok)
             if snap is None:
-                return {"status": "unavailable", "message": "GNOME Shell desktop service is disconnected.", "requestId": tok.request_id}
+                return {"status": "unavailable", "message": snapshot_error or "Desktop service is disconnected.", "requestId": tok.request_id}
             if snap.locked:
                 return {"status": "denied", "message": "Desktop is locked.", "requestId": tok.request_id}
 
@@ -536,9 +570,9 @@ class DesktopActionExecutor:
                 hint = str(args.get("title_hint", "")).strip()
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="switch", summary=f"Switch to {query or 'previous window'}", status="attempted")
                 if not query:
-                    snap = self.bridge.refresh_snapshot(cancel_token=tok) if self.bridge.desktop_connected else None
+                    snap, snapshot_error = self.router._fresh_snapshot(tok)
                     if snap is None:
-                        res = {"status": "unavailable", "message": "GNOME Shell desktop service is unavailable."}
+                        res = {"status": "unavailable", "message": snapshot_error or "Desktop service is unavailable."}
                     elif not snap.previous_window:
                         res = {"status": "not_found", "message": "No previous window recorded."}
                     else:
@@ -603,9 +637,9 @@ class DesktopActionExecutor:
                 kind = str(args.get("kind", "window")).lower()
                 if not self.allow_desktop_control:
                     return {"status": "denied", "message": "Desktop control is disabled."}
-                snap = self.bridge.refresh_snapshot(cancel_token=tok) if self.bridge.desktop_connected else None
+                snap, snapshot_error = self.router._fresh_snapshot(tok)
                 if snap is None:
-                    return {"status": "unavailable", "message": "Desktop service unavailable."}
+                    return {"status": "unavailable", "message": snapshot_error or "Desktop service unavailable."}
                 if kind == "workspace":
                     if not snap.previous_ws:
                         return {"status": "not_found", "message": "No previous workspace."}
@@ -693,7 +727,7 @@ class DesktopActionExecutor:
                 return self.bridge.request_desktop("guide", payload, timeout_sec=1.5, cancel_token=tok)
 
             # --------------------------------------------------------------
-            # Low-level Wayland libei pointer/keyboard execution
+            # Low-level backend input execution
             # --------------------------------------------------------------
             if name == "move_mouse":
                 x, y = float(args["x"]), float(args["y"])
@@ -947,16 +981,38 @@ class DesktopActionExecutor:
                 ctrl = self._require_input(tok)
                 ctrl.hotkey(["ctrl", "c"])
                 time.sleep(0.15)
-                proc = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2)
-                if proc.returncode != 0:
-                    return {"status": "outcome_unknown", "message": "Copy shortcut sent, but the Wayland clipboard could not be read."}
-                return {"status": "verified", "text": proc.stdout}
+                try:
+                    text = (
+                        self.clipboard_read()
+                        if self.clipboard_read is not None
+                        else subprocess.run(
+                            ["wl-paste", "--no-newline"],
+                            capture_output=True,
+                            text=True,
+                            timeout=2,
+                            check=True,
+                        ).stdout
+                    )
+                except Exception as exc:
+                    return {"status": "outcome_unknown", "message": f"Copy shortcut sent, but clipboard read failed: {exc}"}
+                return {"status": "verified", "text": text}
 
             if name == "write_clipboard":
                 text = str(args.get("text", ""))
-                proc = subprocess.run(["wl-copy"], input=text, text=True, capture_output=True, timeout=2)
-                if proc.returncode != 0:
-                    return {"status": "error", "message": "Could not write to the Wayland clipboard."}
+                try:
+                    if self.clipboard_write is not None:
+                        self.clipboard_write(text)
+                    else:
+                        subprocess.run(
+                            ["wl-copy"],
+                            input=text,
+                            text=True,
+                            capture_output=True,
+                            timeout=2,
+                            check=True,
+                        )
+                except Exception as exc:
+                    return {"status": "error", "message": f"Could not write to the system clipboard: {exc}"}
                 if bool(args.get("paste", False)):
                     ctrl = self._require_input(tok)
                     ctrl.hotkey(["ctrl", "v"])
@@ -1301,7 +1357,7 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="move_mouse",
-            description="Smoothly move the visible Wayland cursor to normalized screen coordinates (0..1000).",
+            description="Smoothly move the visible desktop cursor to normalized screen coordinates (0..1000).",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
@@ -1404,19 +1460,19 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="read_clipboard",
-            description="Read text currently available in the native Wayland clipboard.",
+            description="Read text currently available in the system clipboard for the user's explicit request.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {}},
         ),
         types.FunctionDeclaration(
             name="copy_selected_text",
-            description="Copy the currently selected text with Ctrl+C and return the Wayland clipboard text.",
+            description="Copy the currently selected text with Ctrl+C and return the system clipboard text.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {}},
         ),
         types.FunctionDeclaration(
             name="write_clipboard",
-            description="Write text to the native Wayland clipboard, optionally pasting it immediately.",
+            description="Write text to the system clipboard, optionally pasting it immediately.",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
@@ -1426,7 +1482,7 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="paste_from_clipboard",
-            description="Paste the current native Wayland clipboard contents into the focused application.",
+            description="Paste the current system clipboard contents into the focused application.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {}},
         ),

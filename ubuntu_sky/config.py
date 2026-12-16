@@ -115,6 +115,7 @@ class SkyConfig:
     allow_legacy_terminal_tool: bool = False
     action_speed: str = "balanced"  # deliberate | balanced | fast
     portal_restore_token: str = ""
+    x11_control_consent: bool = False
     mic_enabled_on_start: bool = True
     screen_stream_on_start: bool = False  # Default screen sharing OFF until explicit user consent/toggle
     local_only_mode: bool = False

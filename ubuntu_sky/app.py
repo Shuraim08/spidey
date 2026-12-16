@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
@@ -27,15 +27,19 @@ from ubuntu_sky.audio_io import (
 from ubuntu_sky.config import APP_DIR, SkyConfig, get_log_path
 from ubuntu_sky.context_manager import ContextManager
 from ubuntu_sky.conversation_manager import ConversationTurnManager
+from ubuntu_sky.desktop_backend import (
+    DesktopInput,
+    DisplayBackendInfo,
+    DisplayBackendKind,
+    ScreenCapture,
+    detect_display_backend,
+)
 from ubuntu_sky.desktop_bridge import DesktopBridgeServer
 from ubuntu_sky.desktop_state import DesktopSnapshot, DesktopStateCache
 from ubuntu_sky.desktop_tools import DesktopActionExecutor
 from ubuntu_sky.gemini_live import GeminiLiveSessionManager
-from ubuntu_sky.input_ei import WaylandInputController
 from ubuntu_sky.intent_router import IntentRouter, derive_action_scope
 from ubuntu_sky.memory_db import MemoryStore
-from ubuntu_sky.portal import DesktopPortalSession, PortalError, PortalGrants, PortalStream
-from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
 from ubuntu_sky.security import (
     ActionScopeKind,
     ApprovalStore,
@@ -50,6 +54,11 @@ from ubuntu_sky.theme import GnomeThemeWatcher, resolve_palette
 from ubuntu_sky.ui import ConsentDialog, FloatingSkyWindow, SettingsDialog, SkyUiBridge
 from ubuntu_sky.wake_word import LocalWakeWordDetector
 
+if TYPE_CHECKING:
+    from ubuntu_sky.input_ei import WaylandInputController
+    from ubuntu_sky.portal import DesktopPortalSession, PortalGrants, PortalStream
+    from ubuntu_sky.x11_backend import X11Connection, X11InputController, X11Monitor, X11ScreenCapture, X11WindowManager
+
 LEGACY_IPC_SOCKET_NAME = "spidey-ubuntu-assistant-ipc"
 EXTENSION_UUID = "spidey@local"
 
@@ -63,6 +72,72 @@ def get_state_file_path() -> Path:
     if runtime_dir:
         return Path(runtime_dir) / "spidey-state.json"
     return Path(f"/tmp/spidey-state-{os.getuid()}.json")
+
+
+class QtClipboardBroker(QtCore.QObject):
+    """Marshals X11 clipboard operations onto the GUI thread."""
+
+    requested = QtCore.Signal(str, object, object)
+
+    def __init__(self, parent: QtCore.QObject) -> None:
+        super().__init__(parent)
+        self.requested.connect(self._handle_request)
+
+    def _invoke(self, operation: str, payload: object = None) -> object:
+        if QtCore.QThread.currentThread() == self.thread():
+            return self._perform(operation, payload)
+        done = threading.Event()
+        result: dict[str, object] = {}
+        self.requested.emit(operation, payload, (done, result))
+        if not done.wait(timeout=5.0):
+            raise TimeoutError(f"X11 clipboard {operation} did not complete on the GUI thread.")
+        if "error" in result:
+            error = result["error"]
+            raise RuntimeError(f"X11 clipboard {operation} failed: {error}") from error
+        return result.get("value")
+
+    def _perform(self, operation: str, payload: object) -> object:
+        clipboard = QtWidgets.QApplication.clipboard()
+        if operation == "read":
+            return clipboard.text()
+        if operation == "write":
+            clipboard.setText(str(payload))
+            if clipboard.text() != str(payload):
+                raise RuntimeError("Clipboard contents did not match the requested text.")
+            return None
+        if operation == "snapshot":
+            mime = clipboard.mimeData()
+            return {str(fmt): bytes(mime.data(fmt)) for fmt in mime.formats()}
+        if operation == "restore":
+            mime = QtCore.QMimeData()
+            for fmt, data in dict(payload or {}).items():
+                mime.setData(fmt, QtCore.QByteArray(data))
+            clipboard.setMimeData(mime)
+            return None
+        raise ValueError(f"Unsupported clipboard operation {operation!r}.")
+
+    @QtCore.Slot(str, object, object)
+    def _handle_request(self, operation: str, payload: object, state: object) -> None:
+        done, result = state
+        try:
+            result["value"] = self._perform(operation, payload)
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            done.set()
+
+    def read_text(self) -> str:
+        return str(self._invoke("read"))
+
+    def write_text(self, text: str) -> None:
+        self._invoke("write", text)
+
+    def snapshot(self) -> dict[str, bytes]:
+        value = self._invoke("snapshot")
+        return dict(value or {})
+
+    def restore(self, snapshot: dict[str, bytes]) -> None:
+        self._invoke("restore", snapshot)
 
 
 def is_gnome_extension_enabled(uuid: str = EXTENSION_UUID) -> bool:
@@ -137,6 +212,8 @@ def _bind_stream_to_region(
         if len(input_ctrl.regions) == 1:
             region = input_ctrl.regions[0]
         else:
+            from ubuntu_sky.portal import PortalError
+
             raise PortalError("Cannot map selected ScreenCast stream uniquely to an EIS display region.")
 
     rx, ry, rw, rh = region.x, region.y, region.width, region.height
@@ -154,9 +231,26 @@ def _bind_stream_to_region(
 class SpideyApp(QtCore.QObject):
     """Coordinates local desktop/browser bridges, dormant wake-word, portals, AEC audio, memory, Gemini Live, and UI."""
 
-    def __init__(self, qt_app: QtWidgets.QApplication) -> None:
+    def __init__(
+        self,
+        qt_app: QtWidgets.QApplication,
+        display_info: Optional[DisplayBackendInfo] = None,
+    ) -> None:
         super().__init__()
         self.qt_app = qt_app
+        self.display_info = display_info or detect_display_backend()
+        self.x11_connection: Optional[X11Connection] = None
+        self.x11_window_manager: Optional[X11WindowManager] = None
+        if self.display_info.kind is DisplayBackendKind.X11:
+            from ubuntu_sky.x11_backend import X11Connection, X11WindowManager
+
+            self.x11_connection = X11Connection(self.display_info.display)
+            self.x11_window_manager = X11WindowManager(self.x11_connection)
+        self.clipboard_broker = (
+            QtClipboardBroker(self)
+            if self.display_info.kind is DisplayBackendKind.X11
+            else None
+        )
         self.log = _setup_logging()
         self.cfg = SkyConfig.load()
         self.memory = MemoryStore()
@@ -187,6 +281,7 @@ class SpideyApp(QtCore.QObject):
             task_manager=self.task_manager,
             allow_desktop_control=self.cfg.allow_desktop_control,
             allow_browser_bridge=self.cfg.allow_browser_bridge,
+            native_desktop=self.x11_window_manager,
         )
 
         # Startup 15-day rolling retention cleanup & unfinished task checkpoint recovery
@@ -229,8 +324,8 @@ class SpideyApp(QtCore.QObject):
         self.executor: Optional[DesktopActionExecutor] = self._make_executor(input_ctrl=None, screen_cap=None)
 
         self.portal: Optional[DesktopPortalSession] = None
-        self.screen_cap: Optional[PipeWireScreenCapture] = None
-        self.input_ctrl: Optional[WaylandInputController] = None
+        self.screen_cap: Optional[ScreenCapture] = None
+        self.input_ctrl: Optional[DesktopInput] = None
         self.mic: Optional[MicrophoneCapture] = None
         self.dormant_mic: Optional[MicrophoneCapture] = None
         self.speaker: Optional[AudioPlayback] = None
@@ -287,8 +382,8 @@ class SpideyApp(QtCore.QObject):
     def _make_executor(
         self,
         *,
-        input_ctrl: Optional[WaylandInputController],
-        screen_cap: Optional[PipeWireScreenCapture],
+        input_ctrl: Optional[DesktopInput],
+        screen_cap: Optional[ScreenCapture],
         stream_to_logical: Optional[Callable[[float, float], Tuple[float, float]]] = None,
     ) -> DesktopActionExecutor:
         return DesktopActionExecutor(
@@ -308,7 +403,82 @@ class SpideyApp(QtCore.QObject):
             stream_to_logical=stream_to_logical,
             confirm_callback=self._confirm_from_worker,
             on_action=self._on_tool_action,
+            clipboard_read=self.clipboard_broker.read_text if self.clipboard_broker else None,
+            clipboard_write=self.clipboard_broker.write_text if self.clipboard_broker else None,
+            screen_bounds=self._logical_screen_bounds(),
         )
+
+    def _logical_screen_bounds(self) -> Tuple[int, int, int, int]:
+        screens = self.qt_app.screens()
+        if not screens:
+            return (0, 0, 0, 0)
+        geometries = [screen.geometry() for screen in screens]
+        left = min(rect.x() for rect in geometries)
+        top = min(rect.y() for rect in geometries)
+        right = max(rect.x() + rect.width() for rect in geometries)
+        bottom = max(rect.y() + rect.height() for rect in geometries)
+        return left, top, right - left, bottom - top
+
+    def _x11_monitor_layout(self) -> list[X11Monitor]:
+        from ubuntu_sky.x11_backend import X11Monitor
+
+        monitors = []
+        for screen in self.qt_app.screens():
+            geometry = screen.geometry()
+            scale = float(screen.devicePixelRatio())
+            logical = (geometry.x(), geometry.y(), geometry.width(), geometry.height())
+            physical = (
+                round(geometry.x() * scale),
+                round(geometry.y() * scale),
+                round(geometry.width() * scale),
+                round(geometry.height() * scale),
+            )
+            monitors.append(X11Monitor(screen.name(), logical, physical, scale))
+        if not monitors:
+            raise RuntimeError("Qt reports no active X11 monitor geometry.")
+        return monitors
+
+    def _new_x11_input(self) -> X11InputController:
+        if self.x11_connection is None:
+            raise RuntimeError("The X11 display connection is unavailable.")
+        from ubuntu_sky.x11_backend import X11InputController
+
+        return X11InputController(
+            self.x11_connection,
+            self._x11_monitor_layout(),
+            paste_text=self._paste_x11_text,
+        )
+
+    def _new_x11_screen_capture(self) -> X11ScreenCapture:
+        if self.x11_connection is None:
+            raise RuntimeError("The X11 display connection is unavailable.")
+        from ubuntu_sky.x11_backend import X11ScreenCapture
+
+        return X11ScreenCapture(
+            self.x11_connection.display_name,
+            fps=self.cfg.screen_fps,
+            cursor_position=lambda: tuple(
+                float(value) for value in self.x11_connection.pointer()
+            ),
+        )
+
+    def _paste_x11_text(self, text: str, cancel_event: Any) -> None:
+        if self.clipboard_broker is None or self.input_ctrl is None:
+            raise RuntimeError("X11 clipboard typing is unavailable without an active input controller.")
+        snapshot = self.clipboard_broker.snapshot()
+        try:
+            self.clipboard_broker.write_text(text)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Text input cancelled before paste.")
+            self.input_ctrl.hotkey(["ctrl", "v"])
+            deadline = time.monotonic() + 0.75
+            while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Text input cancelled during clipboard paste.")
+                time.sleep(0.025)
+        finally:
+            if self.clipboard_broker.read_text() == text:
+                self.clipboard_broker.restore(snapshot)
 
     def _on_desktop_snapshot(self, snap: DesktopSnapshot) -> None:
         if snap.locked and not self._last_locked:
@@ -330,6 +500,9 @@ class SpideyApp(QtCore.QObject):
             "mode": self.window._mode if running else "pill",
             "model": self.cfg.model,
             "local_only": self.cfg.local_only_mode,
+            "display_backend": self.display_info.kind.value,
+            "desktop_control": bool(self.executor and self.executor.allow_desktop_control and self.input_ctrl),
+            "screen_sharing": bool(self.screen_cap and self.window.screen_btn.isChecked()),
             "ts": time.time(),
         }
         tmp = self._state_file.with_suffix(".tmp")
@@ -402,6 +575,9 @@ class SpideyApp(QtCore.QObject):
                     "mode": self.window._mode,
                     "model": self.cfg.model,
                     "local_only": self.cfg.local_only_mode,
+                    "display_backend": self.display_info.kind.value,
+                    "desktop_control": bool(self.executor and self.executor.allow_desktop_control and self.input_ctrl),
+                    "screen_sharing": bool(self.screen_cap and self.window.screen_btn.isChecked()),
                     "desktop_bridge": self.desktop_bridge.desktop_connected,
                     "browser_bridge": self.desktop_bridge.browser_connected,
                 }
@@ -605,13 +781,27 @@ class SpideyApp(QtCore.QObject):
                 self.bridge.error_received.emit("Gemini API key required before waking SPIDEY.")
                 return
 
-        if not self.cfg.portal_restore_token:
-            consent = ConsentDialog(self.cfg, self.window._palette, self.window)
+        needs_consent = (
+            self.display_info.kind is DisplayBackendKind.WAYLAND
+            and not self.cfg.portal_restore_token
+        ) or (
+            self.display_info.kind is DisplayBackendKind.X11
+            and not self.cfg.x11_control_consent
+        )
+        if needs_consent:
+            consent = ConsentDialog(
+                self.cfg,
+                self.window._palette,
+                self.window,
+                backend_name=self.display_info.kind.value,
+            )
             if consent.exec() != QtWidgets.QDialog.DialogCode.Accepted:
                 self.bridge.status_changed.emit("dormant", "Consent cancelled")
                 return
             self.cfg.allow_desktop_control = consent.chk_control.isChecked()
             self.cfg.require_confirm_consequential = consent.chk_confirm.isChecked()
+            if self.display_info.kind is DisplayBackendKind.X11:
+                self.cfg.x11_control_consent = consent.chk_control.isChecked()
             self.cfg.save()
             self.window.ctrl_btn.setChecked(self.cfg.allow_desktop_control)
 
@@ -622,38 +812,52 @@ class SpideyApp(QtCore.QObject):
         want_screencast = bool(self.window.screen_btn.isChecked())
         want_control = bool(self.cfg.allow_desktop_control)
         portal: Optional[DesktopPortalSession] = None
-        screen_cap: Optional[PipeWireScreenCapture] = None
-        input_ctrl: Optional[WaylandInputController] = None
+        screen_cap: Optional[ScreenCapture] = None
+        input_ctrl: Optional[DesktopInput] = None
         stream_mapper: Optional[Callable[[float, float], Tuple[float, float]]] = None
 
         try:
-            if want_screencast or want_control:
-                portal = DesktopPortalSession()
-                self.portal = portal
-                grants = portal.open(
-                    screencast=want_screencast,
-                    remote_desktop=want_control,
-                    restore_token=self.cfg.portal_restore_token,
-                    timeout_sec=90.0,
-                )
-                if grants.restore_token:
-                    self.cfg.portal_restore_token = grants.restore_token
-                    self.cfg.save()
-
-                if want_control and grants.eis_fd is not None:
-                    eis_fd = grants.eis_fd
-                    grants.eis_fd = None
-                    input_ctrl = WaylandInputController(eis_fd)
+            if self.display_info.kind is DisplayBackendKind.X11:
+                if want_control:
+                    input_ctrl = self._new_x11_input()
                     self.input_ctrl = input_ctrl
-                    input_ctrl.start(timeout_sec=5.0)
+                if want_screencast:
+                    screen_cap = self._new_x11_screen_capture()
+                    self.screen_cap = screen_cap
+                    screen_cap.start()
+                    screen_cap.wait_for_frame(timeout_sec=5.0)
+            else:
+                from ubuntu_sky.input_ei import WaylandInputController
+                from ubuntu_sky.portal import DesktopPortalSession
+                from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
 
-                if want_screencast and grants.pipewire_fd is not None:
-                    stream, stream_mapper = _bind_stream_to_region(grants, input_ctrl)
-                    if stream is not None:
-                        screen_cap = PipeWireScreenCapture(grants.pipewire_fd, stream.node_id)
-                        self.screen_cap = screen_cap
-                        screen_cap.start()
-                        screen_cap.wait_for_frame(timeout_sec=5.0)
+                if want_screencast or want_control:
+                    portal = DesktopPortalSession()
+                    self.portal = portal
+                    grants = portal.open(
+                        screencast=want_screencast,
+                        remote_desktop=want_control,
+                        restore_token=self.cfg.portal_restore_token,
+                        timeout_sec=90.0,
+                    )
+                    if grants.restore_token:
+                        self.cfg.portal_restore_token = grants.restore_token
+                        self.cfg.save()
+
+                    if want_control and grants.eis_fd is not None:
+                        eis_fd = grants.eis_fd
+                        grants.eis_fd = None
+                        input_ctrl = WaylandInputController(eis_fd)
+                        self.input_ctrl = input_ctrl
+                        input_ctrl.start(timeout_sec=5.0)
+
+                    if want_screencast and grants.pipewire_fd is not None:
+                        stream, stream_mapper = _bind_stream_to_region(grants, input_ctrl)
+                        if stream is not None:
+                            screen_cap = PipeWireScreenCapture(grants.pipewire_fd, stream.node_id)
+                            self.screen_cap = screen_cap
+                            screen_cap.start()
+                            screen_cap.wait_for_frame(timeout_sec=5.0)
 
             aec_active = False
             if self.cfg.echo_cancellation:
@@ -718,6 +922,7 @@ class SpideyApp(QtCore.QObject):
                 on_spk_level=lambda l: self.bridge.spk_level_changed.emit(l),
                 on_speech_state=lambda s: self.bridge.speech_state_changed.emit(s),
                 on_error=self._on_live_error,
+                backend_name=self.display_info.kind.value,
                 on_budget_alert=lambda mins: QtCore.QTimer.singleShot(
                     0,
                     lambda: self.window.append_feed(
@@ -760,10 +965,6 @@ class SpideyApp(QtCore.QObject):
                 for txt in pending:
                     QtCore.QTimer.singleShot(250, lambda t=txt: self.live.send_text(t) if self.live else None)
 
-        except PortalError as exc:
-            self.sfx.play("error")
-            self.bridge.error_received.emit(str(exc))
-            self.sleep_session(play_chime=False)
         except Exception as exc:
             self.sfx.play("error")
             self.log.exception("SPIDEY startup failed")
@@ -861,23 +1062,67 @@ class SpideyApp(QtCore.QObject):
             if self.executor is not None:
                 self.executor.screen_cap = None
         else:
-            if self.live is not None and self.screen_cap is None and self.portal and self.portal.grants and self.portal.grants.pipewire_fd is not None:
-                stream, mapper = _bind_stream_to_region(self.portal.grants, self.input_ctrl)
-                if stream is not None:
-                    self.screen_cap = PipeWireScreenCapture(self.portal.grants.pipewire_fd, stream.node_id)
-                    self.screen_cap.start()
+            if self.live is not None and self.screen_cap is None:
+                try:
+                    if self.display_info.kind is DisplayBackendKind.X11:
+                        screen_cap = self._new_x11_screen_capture()
+                        screen_cap.start()
+                        screen_cap.wait_for_frame(timeout_sec=5.0)
+                        self.screen_cap = screen_cap
+                        mapper = None
+                    elif self.portal and self.portal.grants and self.portal.grants.pipewire_fd is not None:
+                        from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
+
+                        stream, mapper = _bind_stream_to_region(self.portal.grants, self.input_ctrl)
+                        if stream is None:
+                            raise RuntimeError("The Wayland ScreenCast portal returned no screen stream.")
+                        screen_cap = PipeWireScreenCapture(self.portal.grants.pipewire_fd, stream.node_id)
+                        screen_cap.start()
+                        screen_cap.wait_for_frame(timeout_sec=5.0)
+                        self.screen_cap = screen_cap
+                    else:
+                        raise RuntimeError("The active backend has no authorized screen-capture source.")
                     if self.executor:
                         self.executor.screen_cap = self.screen_cap
                         self.executor.stream_to_logical = mapper
-                    if self.live:
-                        self.live.screen_cap = self.screen_cap
+                    self.live.screen_cap = self.screen_cap
+                    self.live.set_screen_streaming(True)
                     self._preview_timer.start(1000)
+                except Exception as exc:
+                    self.log.exception("Could not enable screen sharing.")
+                    self.bridge.error_received.emit(f"Screen sharing could not start: {exc}")
+                    if self.live:
+                        self.live.set_screen_streaming(False)
+                    self.window.screen_btn.setChecked(False)
 
     @QtCore.Slot(bool)
     def _on_control_toggled(self, enabled: bool) -> None:
+        if self.display_info.kind is DisplayBackendKind.X11 and enabled:
+            self.cfg.x11_control_consent = True
+            self.cfg.save()
         self.router.allow_desktop_control = enabled
         if self.executor is not None:
             self.executor.allow_desktop_control = enabled
+        if self.display_info.kind is not DisplayBackendKind.X11 or self.live is None:
+            return
+        if enabled and self.input_ctrl is None:
+            try:
+                input_ctrl = self._new_x11_input()
+                self.input_ctrl = input_ctrl
+                self.executor.input_ctrl = input_ctrl
+                self.executor.clear_interrupt()
+            except Exception as exc:
+                self.log.exception("Could not enable X11 desktop input.")
+                self.cfg.allow_desktop_control = False
+                self.router.allow_desktop_control = False
+                self.executor.allow_desktop_control = False
+                self.bridge.error_received.emit(f"Desktop control could not start: {exc}")
+                self.window.ctrl_btn.setChecked(False)
+        elif not enabled and self.input_ctrl is not None:
+            self.input_ctrl.close()
+            self.input_ctrl = None
+            if self.executor is not None:
+                self.executor.input_ctrl = None
 
     @QtCore.Slot()
     def _on_emergency_stop(self) -> None:
@@ -976,10 +1221,9 @@ class SpideyApp(QtCore.QObject):
         self.sfx.enabled = self.cfg.sfx_enabled
         self.sfx.volume = self.cfg.sfx_volume
         self.wake_detector.set_sensitivity(self.cfg.wake_word_sensitivity)
-        self.router.allow_desktop_control = self.cfg.allow_desktop_control
+        self._on_control_toggled(self.cfg.allow_desktop_control)
         self.router.allow_browser_bridge = self.cfg.allow_browser_bridge
         if self.executor is not None:
-            self.executor.allow_desktop_control = self.cfg.allow_desktop_control
             self.executor.allow_browser_bridge = self.cfg.allow_browser_bridge
             self.executor.require_confirm_consequential = self.cfg.require_confirm_consequential
             self.executor.action_speed = self.cfg.action_speed
@@ -1035,6 +1279,9 @@ class SpideyApp(QtCore.QObject):
         self._stop_dormant_listener()
         self.sleep_session(play_chime=False)
         self.desktop_bridge.stop()
+        if self.x11_connection is not None:
+            self.x11_connection.close()
+            self.x11_connection = None
         self.mutation_queue.close()
         self._current_state = "offline"
         self._write_state_file(running=False)
@@ -1097,6 +1344,14 @@ def main() -> int:
     elif "--quit" in args:
         ipc_cmd = "quit"
 
+    try:
+        display_info = detect_display_backend()
+    except RuntimeError as exc:
+        print(f"SPIDEY could not connect to the active display server: {exc}", file=sys.stderr)
+        return 1
+    if display_info.kind is DisplayBackendKind.X11:
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+
     qt_app = QtWidgets.QApplication(sys.argv)
     qt_app.setApplicationName("SPIDEY")
     qt_app.setDesktopFileName("spidey")
@@ -1111,7 +1366,7 @@ def main() -> int:
     if icon_path.exists():
         qt_app.setWindowIcon(QtGui.QIcon(str(icon_path)))
 
-    controller = SpideyApp(qt_app)
+    controller = SpideyApp(qt_app, display_info=display_info)
     controller.show()
     if post_launch_cmd:
         QtCore.QTimer.singleShot(180, lambda: controller._dispatch_ipc_command(post_launch_cmd))

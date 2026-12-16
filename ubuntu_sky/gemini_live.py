@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import shutil
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
@@ -18,9 +19,9 @@ from ubuntu_sky.audio_io import AudioPlayback, MicrophoneCapture
 from ubuntu_sky.config import SkyConfig
 from ubuntu_sky.context_manager import ContextManager
 from ubuntu_sky.conversation_manager import ConversationTurnManager, TurnIntent
+from ubuntu_sky.desktop_backend import ScreenCapture
 from ubuntu_sky.desktop_tools import DesktopActionExecutor, build_tool_declarations
 from ubuntu_sky.intent_router import derive_action_scope
-from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
 from ubuntu_sky.security import ActionScopeKind, CancelToken, GenerationCoordinator, MutationQueue
 from ubuntu_sky.task_manager import PersistentTaskManager
 
@@ -28,7 +29,7 @@ log = logging.getLogger("spidey.live")
 
 MAX_LIVE_VIDEO_FPS = 1.0
 
-SPIDEY_SYSTEM_PROMPT = """You are SPIDEY, an intelligent, warm, quick-witted personal AI desktop companion running natively on Ubuntu 24.04 GNOME Wayland.
+SPIDEY_SYSTEM_PROMPT = """You are SPIDEY, an intelligent, warm, quick-witted personal AI desktop companion running natively on Ubuntu 24.04 GNOME.
 
 Personality & Conversation Style:
 - Channel a youthful, approachable, sharp, friendly energy—observant, empathetic, and calm, with occasional subtle wit when natural.
@@ -45,7 +46,7 @@ Languages:
 
 Desktop, Workspace, Browser & Task Rules:
 - You are an active desktop-operating assistant. Use the authorized tools to open applications and URLs, navigate websites, search, click, type, scroll, copy, paste, switch windows/tabs, and complete multi-step tasks.
-- Your eyes are PipeWire screen frames only while screen sharing is enabled; your mouse and keyboard are libei only while desktop control is granted. GNOME provides window/workspace awareness; Chrome tab awareness is available only while its bridge is connected. Clipboard transfer uses the native Wayland clipboard tools when available. Persistent tasks support multi-step continuity.
+- Screen frames are available only while the user has explicitly enabled screen sharing. Mouse and keyboard control are available only while desktop control is authorized. Use the active backend and capability status supplied below; never assume a particular display server or claim a capability that is unavailable. Window/workspace awareness comes from the GNOME Shell bridge when connected; Chrome tab awareness is optional and available only while its bridge is connected. Clipboard reads are scoped to explicit user-requested operations. Persistent tasks support multi-step continuity.
 - Accessibility metadata is not required for visual operation. If a target is not exposed semantically, use a current shared screen frame and authorized coordinate/keyboard tools. If screen sharing or input permission is unavailable, state that actual permission/status instead of inventing an accessibility limitation.
 - Always prefer semantic tools (`desktop_query`, `switch_to_application`, `open_application`, `open_new_window`, `open_url`, `open_browser_tab`, `search_web`, `browser_query`, `switch_to_tab`) over visual guessing.
 - Use raw mouse, keyboard, and clipboard tools for interactions that semantic tools cannot perform.
@@ -86,7 +87,7 @@ class GeminiLiveSessionManager:
         self,
         config: SkyConfig,
         executor: DesktopActionExecutor,
-        screen_cap: Optional[PipeWireScreenCapture],
+        screen_cap: Optional[ScreenCapture],
         mic: MicrophoneCapture,
         speaker: AudioPlayback,
         *,
@@ -103,8 +104,10 @@ class GeminiLiveSessionManager:
         on_error: Optional[Callable[[str], None]] = None,
         on_turn_complete: Optional[Callable[[], None]] = None,
         on_budget_alert: Optional[Callable[[float], None]] = None,
+        backend_name: str = "unknown",
     ) -> None:
         self.config = config
+        self.backend_name = backend_name
         self.executor = executor
         self.screen_cap = screen_cap
         self.mic = mic
@@ -502,6 +505,29 @@ class GeminiLiveSessionManager:
 
     def _build_system_instruction(self) -> str:
         prompt = SPIDEY_SYSTEM_PROMPT
+        input_available = bool(self.executor.allow_desktop_control and self.executor.input_ctrl is not None)
+        screen_active = bool(self._screen_streaming_enabled and self.screen_cap is not None)
+        window_available = bool(
+            self.executor.bridge.desktop_connected or self.executor.router.native_desktop is not None
+        )
+        browser_available = bool(self.executor.allow_browser_bridge and self.executor.bridge.browser_connected)
+        clipboard_available = bool(
+            self.executor.clipboard_read
+            or (
+                self.backend_name == "wayland"
+                and shutil.which("wl-paste")
+                and shutil.which("wl-copy")
+            )
+        )
+        prompt += (
+            "\n\nActive Desktop Runtime:\n"
+            f"- Display backend: {self.backend_name}.\n"
+            f"- Desktop input: {'authorized and connected' if input_available else 'unavailable or disabled'}.\n"
+            f"- Screen sharing: {'enabled by the user' if screen_active else 'disabled; do not capture or transmit screen content'}.\n"
+            f"- Window/workspace management: {'available' if window_available else 'GNOME Shell bridge unavailable'}.\n"
+            f"- Chrome tab bridge: {'connected' if browser_available else 'disconnected; use ordinary visible browser navigation'}.\n"
+            f"- Clipboard: {'available for explicit user-requested operations' if clipboard_available else 'unavailable'}.\n"
+        )
         if self.context_manager is not None:
             ctx_block = self.context_manager.build_system_context_block()
             if ctx_block:
