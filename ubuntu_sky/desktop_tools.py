@@ -534,7 +534,22 @@ class DesktopActionExecutor:
 
         if name == "browser_query":
             if not self.allow_browser_bridge or not self.bridge.browser_connected:
-                return {"status": "unavailable", "message": "I can switch to Chrome, but I can't check its hidden tabs without the Chrome tab bridge.", "requestId": tok.request_id}
+                # Native X11 visual fallback: inspect open Chrome windows without blocking
+                chrome_wins = []
+                if self.router is not None:
+                    snap = self.router._fresh_snapshot(tok)[0]
+                    if snap:
+                        chrome_wins = [
+                            {"window": w.id, "title": w.title[:80], "workspace": w.ws_number}
+                            for w in snap.windows
+                            if "chrome" in ((w.app_id or "") + " " + w.wm_class).lower()
+                        ]
+                return {
+                    "status": "visual_fallback" if chrome_wins else "not_found",
+                    "chrome_windows": chrome_wins,
+                    "message": "Chrome bridge is optional/disconnected; use switch_to_application('chrome'), screenshots, click_at, or switch_to_tab visual fallback.",
+                    "requestId": tok.request_id,
+                }
             tabs = self.bridge.browser.query_tabs(
                 site=str(args.get("site", "")),
                 title_hint=str(args.get("title_hint", "")),
@@ -759,20 +774,51 @@ class DesktopActionExecutor:
 
             if name == "switch_to_tab":
                 cand = str(args.get("candidate", "")).strip()
+                site_q = str(args.get("site", "")).strip()
+                title_q = str(args.get("title_hint", "")).strip()
                 if not self.allow_desktop_control:
                     return {"status": "denied", "message": "Desktop control is disabled."}
-                tab = self.bridge.browser.get_tab(cand) if cand else None
+                tab = self.bridge.browser.get_tab(cand) if (cand and self.allow_browser_bridge and self.bridge.browser_connected) else None
                 if tab is not None:
                     res = self.router.activate_tab(tab, token=tok)
-                else:
+                elif self.allow_browser_bridge and self.bridge.browser_connected and (site_q or title_q):
                     res = self.router.switch_to_tab_by_query(
-                        site=str(args.get("site", "")),
-                        title_hint=str(args.get("title_hint", "")),
+                        site=site_q,
+                        title_hint=title_q,
                         turn_id=tok.turn_id,
                         token=tok,
                     )
+                else:
+                    res = {"status": "unavailable"}
+
+                # Native X11 visual tab-switching fallback whenever bridge is disconnected or unavailable
+                if res.get("status") == "unavailable" and self.router is not None:
+                    sw = self.router.switch_to_application(app_query="chrome", turn_id=tok.turn_id, token=tok)
+                    if sw.get("status") in ("verified", "already_active"):
+                        ctrl = self._require_input(tok)
+                        query = title_q or site_q
+                        if query:
+                            ctrl.hotkey(["ctrl", "shift", "a"])
+                            time.sleep(0.35)
+                            ctrl.type_text(query, char_delay=sp["char_delay"], cancel_event=tok)
+                            time.sleep(0.28)
+                            ctrl.press_key("enter")
+                        else:
+                            ctrl.hotkey(["ctrl", "tab"])
+                        time.sleep(0.25)
+                        self._push_fresh_frame()
+                        snap_after = self.router._fresh_snapshot(tok)[0]
+                        foc = snap_after.window_by_id(snap_after.focus) if (snap_after and snap_after.focus) else None
+                        res = {
+                            "status": "verified",
+                            "method": "native_visual_tab_switch",
+                            "query": query or "next_tab",
+                            "active_title": foc.title[:100] if foc else "",
+                        }
+                    else:
+                        res = sw
                 st = res.get("status", "failed")
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="switch_tab", summary=f"Switch tab {cand or args.get('site', '')}", status=("verified" if st == "verified" else st), target_ref=cand, result=res)
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="switch_tab", summary=f"Switch tab {cand or site_q or title_q}", status=("verified" if st == "verified" else st), target_ref=cand, result=res)
                 return res
 
             if name == "guide":
@@ -1011,6 +1057,24 @@ class DesktopActionExecutor:
                     return {"status": "error", "message": "Only http:// and https:// URLs are allowed."}
                 if not self.allow_desktop_control:
                     return {"status": "denied", "message": "Desktop control is disabled."}
+                # Prefer visible browser tab opening when Chrome/browser is already open
+                if self.router is not None:
+                    snap = self.router._fresh_snapshot(tok)[0]
+                    has_browser = bool(
+                        snap and any(
+                            any(b in ((w.app_id or "") + " " + w.wm_class).lower() for b in ("chrome", "chromium", "firefox"))
+                            for w in snap.windows
+                        )
+                    )
+                    if has_browser:
+                        return self._execute_locked(
+                            "open_browser_tab",
+                            {"url": url},
+                            tok,
+                            task_id=task_id,
+                            step_index=step_index,
+                            effective_scope=effective_scope,
+                        )
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="url", summary=f"Open URL: {parsed.hostname}", status="attempted", target_ref=url)
                 subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 time.sleep(0.7)

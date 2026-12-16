@@ -531,7 +531,7 @@ class GeminiLiveSessionManager:
             f"- Desktop input: {'authorized and connected' if input_available else 'unavailable or disabled'}.\n"
             f"- Screen sharing: {'enabled by the user' if screen_active else 'disabled; do not capture or transmit screen content'}.\n"
             f"- Window/workspace management: {'available (' + ('GNOME Shell bridge' if self.executor.bridge.desktop_connected else 'native ' + self.backend_name) + ')' if window_available else 'desktop window service unavailable'}.\n"
-            f"- Chrome tab bridge: {'connected' if browser_available else 'disconnected; use ordinary visible browser navigation'}.\n"
+            f"- Chrome tab bridge: {'connected' if browser_available else 'optional/disconnected (native X11 visual mouse/keyboard & screenshots are fully active)'}.\n"
             f"- Clipboard: {'available for explicit user-requested operations' if clipboard_available else 'unavailable'}."
         )
 

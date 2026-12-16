@@ -313,7 +313,7 @@ class IntentRouter:
         if not self.allow_desktop_control:
             return LocalRouteOutcome(True, "Desktop control is currently turned off.", {"status": "denied"})
         if not self.allow_browser_bridge or not self.bridge.browser_connected:
-            if self.bridge.desktop_connected:
+            if self.bridge.desktop_connected or self.native_desktop is not None:
                 win_res = self.switch_to_application(
                     app_query=scope.target_app or "chrome",
                     workspace_number=scope.workspace_number,
