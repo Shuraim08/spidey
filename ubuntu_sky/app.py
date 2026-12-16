@@ -1094,6 +1094,8 @@ class SpideyApp(QtCore.QObject):
                 self.screen_cap = None
             if self.executor is not None:
                 self.executor.screen_cap = None
+            if self.live is not None and hasattr(self.live, "notify_capabilities_changed"):
+                self.live.notify_capabilities_changed()
         else:
             if self.live is not None and self.screen_cap is None:
                 try:
@@ -1120,6 +1122,8 @@ class SpideyApp(QtCore.QObject):
                         self.executor.stream_to_logical = mapper
                     self.live.screen_cap = self.screen_cap
                     self.live.set_screen_streaming(True)
+                    if hasattr(self.live, "notify_capabilities_changed"):
+                        self.live.notify_capabilities_changed()
                     self._preview_timer.start(1000)
                 except Exception as exc:
                     self.log.exception("Could not enable screen sharing.")
@@ -1157,6 +1161,8 @@ class SpideyApp(QtCore.QObject):
             self.input_ctrl = None
             if self.executor is not None:
                 self.executor.input_ctrl = None
+        if self.live is not None and hasattr(self.live, "notify_capabilities_changed"):
+            self.live.notify_capabilities_changed()
 
     @QtCore.Slot()
     def _on_emergency_stop(self) -> None:

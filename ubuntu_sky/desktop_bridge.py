@@ -650,7 +650,14 @@ class DesktopBridgeServer:
                     with self._lock:
                         self._brow_conns[profile_id] = conn
                     write_framed_json(conn, {"v": PROTOCOL_VERSION, "op": "hello_ok", "paired": True})
-                elif op == "tabs_snapshot" and profile_id:
+                elif op == "tabs_snapshot":
+                    if not profile_id:
+                        ext_id = str(msg.get("extensionId", "")).strip()[:64]
+                        if not ext_id:
+                            break
+                        profile_id = str(msg.get("profileId", "")).strip()[:64] or f"prof_{_pid}"
+                        with self._lock:
+                            self._brow_conns[profile_id] = conn
                     self.browser.update_profile_snapshot(
                         profile_id=profile_id,
                         profile_alias=str(msg.get("profileAlias", "default")),

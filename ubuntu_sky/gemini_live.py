@@ -508,8 +508,7 @@ class GeminiLiveSessionManager:
         if self.on_error is not None:
             self.on_error(message)
 
-    def _build_system_instruction(self) -> str:
-        prompt = SPIDEY_SYSTEM_PROMPT
+    def _runtime_capability_summary(self) -> str:
         input_available = bool(self.executor.allow_desktop_control and self.executor.input_ctrl is not None)
         screen_active = bool(self._screen_streaming_enabled and self.screen_cap is not None)
         window_available = bool(
@@ -524,15 +523,26 @@ class GeminiLiveSessionManager:
                 and shutil.which("wl-copy")
             )
         )
-        prompt += (
-            "\n\nActive Desktop Runtime:\n"
+        return (
+            "Active Desktop Runtime:\n"
             f"- Display backend: {self.backend_name}.\n"
             f"- Desktop input: {'authorized and connected' if input_available else 'unavailable or disabled'}.\n"
             f"- Screen sharing: {'enabled by the user' if screen_active else 'disabled; do not capture or transmit screen content'}.\n"
             f"- Window/workspace management: {'available (' + ('GNOME Shell bridge' if self.executor.bridge.desktop_connected else 'native ' + self.backend_name) + ')' if window_available else 'desktop window service unavailable'}.\n"
             f"- Chrome tab bridge: {'connected' if browser_available else 'disconnected; use ordinary visible browser navigation'}.\n"
-            f"- Clipboard: {'available for explicit user-requested operations' if clipboard_available else 'unavailable'}.\n"
+            f"- Clipboard: {'available for explicit user-requested operations' if clipboard_available else 'unavailable'}."
         )
+
+    def notify_capabilities_changed(self) -> None:
+        """Pushes updated runtime capabilities to the active Live session when toggles/bridges change."""
+        if not self._connected or self._stop_requested.is_set() or not self._loop or not self._text_queue:
+            return
+        msg = f"[Runtime Capability Update]\n{self._runtime_capability_summary()}"
+        self._loop.call_soon_threadsafe(self._enqueue_drop_oldest, self._text_queue, msg)
+
+    def _build_system_instruction(self) -> str:
+        prompt = SPIDEY_SYSTEM_PROMPT
+        prompt += f"\n\n{self._runtime_capability_summary()}\n"
         if self.context_manager is not None:
             ctx_block = self.context_manager.build_system_context_block()
             if ctx_block:
@@ -621,20 +631,25 @@ class GeminiLiveSessionManager:
     async def _restore_context_on_connect(self, session: Any) -> None:
         if self.context_manager is None:
             return
+        cap_msg = f"[Active Runtime Capabilities]\n{self._runtime_capability_summary()}"
         if self._reconnect_count > 0 and self._resumption_handle:
             partial = self.context_manager.peek_interrupted_partial()
             if not partial:
+                with contextlib.suppress(Exception):
+                    await session.send_client_content(
+                        turns=[types.Content(role="user", parts=[types.Part(text=cap_msg)])],
+                        turn_complete=False,
+                    )
                 return
         ctx = self.context_manager.build_reconnection_context()
-        if not ctx:
-            return
-        if ctx:
+        combined = f"{cap_msg}\n\n[Session Restored Context]\n{ctx}" if ctx else cap_msg
+        if combined:
             with contextlib.suppress(Exception):
                 await session.send_client_content(
                     turns=[
                         types.Content(
                             role="user",
-                            parts=[types.Part(text=f"[Session Restored Context]\n{ctx}")],
+                            parts=[types.Part(text=combined)],
                         )
                     ],
                     turn_complete=False,
