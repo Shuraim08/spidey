@@ -96,6 +96,7 @@ class GeminiLiveSessionManager:
         context_manager: Optional[ContextManager] = None,
         task_manager: Optional[PersistentTaskManager] = None,
         memory_context_provider: Optional[Callable[[str], str]] = None,
+        capabilities: Optional[Any] = None,
         on_status: Optional[Callable[[str, str], None]] = None,
         on_transcript: Optional[Callable[[str, str], None]] = None,
         on_mic_level: Optional[Callable[[float], None]] = None,
@@ -123,6 +124,7 @@ class GeminiLiveSessionManager:
         self.context_manager = context_manager
         self.task_manager = task_manager
         self.memory_context_provider = memory_context_provider
+        self.capabilities = capabilities
 
         self.on_status = on_status
         self.on_transcript = on_transcript

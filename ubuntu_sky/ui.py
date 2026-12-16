@@ -1057,6 +1057,34 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         d_top.addWidget(self.action_log_toggle)
         d_lay.addLayout(d_top)
 
+        # JARVIS x Spider-Man Capability & Active Task Telemetry Strip
+        self.cap_strip = QtWidgets.QFrame(self.drawer)
+        self.cap_strip.setObjectName("CapStrip")
+        cap_l = QtWidgets.QHBoxLayout(self.cap_strip)
+        cap_l.setContentsMargins(8, 5, 8, 5)
+        cap_l.setSpacing(6)
+        self.cap_pills: Dict[str, QtWidgets.QLabel] = {}
+        for key, label in (
+            ("gemini", "Gemini"),
+            ("mic", "Mic"),
+            ("input", "Input"),
+            ("screen", "Screen"),
+            ("bridge", "Tab Bridge"),
+        ):
+            lbl = QtWidgets.QLabel(f"● {label}", self.cap_strip)
+            lbl.setStyleSheet("font-size: 11px; padding: 2px 7px; border-radius: 9px; background: rgba(59, 130, 246, 22); border: 1px solid rgba(59, 130, 246, 75);")
+            cap_l.addWidget(lbl)
+            self.cap_pills[key] = lbl
+        cap_l.addStretch(1)
+        d_lay.addWidget(self.cap_strip)
+
+        self.task_banner = QtWidgets.QLabel("", self.drawer)
+        self.task_banner.setObjectName("TaskBanner")
+        self.task_banner.setVisible(False)
+        self.task_banner.setWordWrap(True)
+        self.task_banner.setStyleSheet("font-size: 11px; padding: 5px 9px; border-radius: 8px; background: rgba(185, 56, 48, 26); border: 1px solid rgba(185, 56, 48, 95);")
+        d_lay.addWidget(self.task_banner)
+
         self.drawer_tabs = QtWidgets.QTabWidget(self.drawer)
 
         # Tab 1: Live Conversation
@@ -1187,6 +1215,38 @@ class FloatingSkyWindow(QtWidgets.QWidget):
 
     def open_settings_dialog(self) -> None:
         self._open_settings()
+
+    def update_capability_strip(self, caps: Dict[str, Any]) -> None:
+        """Updates the JARVIS x Spider-Man capability pills from CapabilityRegistry."""
+        if not hasattr(self, "cap_pills"):
+            return
+        mapping = {
+            "gemini": ("Gemini", caps.get("gemini_connection") == "ready", True),
+            "mic": ("Mic", caps.get("microphone") == "ready", True),
+            "input": ("Input", caps.get("mouse_input") == "ready" and not caps.get("emergency_stop"), True),
+            "screen": ("Screen", caps.get("screen_sharing") == "ready", True),
+            "bridge": ("Tab Bridge", caps.get("browser_metadata") == "ready", False),
+        }
+        for key, (label, is_ready, required) in mapping.items():
+            pill = self.cap_pills.get(key)
+            if pill is None:
+                continue
+            if is_ready:
+                pill.setText(f"● {label}")
+                pill.setStyleSheet("font-size: 11px; padding: 2px 7px; border-radius: 9px; color: #93C5FD; background: rgba(59, 130, 246, 36); border: 1px solid rgba(96, 165, 250, 120);")
+            elif not required:
+                pill.setText(f"○ {label} (opt)")
+                pill.setStyleSheet("font-size: 11px; padding: 2px 7px; border-radius: 9px; opacity: 0.72; background: rgba(158, 146, 130, 24); border: 1px solid rgba(158, 146, 130, 70);")
+            else:
+                pill.setText(f"○ {label}")
+                pill.setStyleSheet("font-size: 11px; padding: 2px 7px; border-radius: 9px; color: #FCA5A5; background: rgba(185, 56, 48, 28); border: 1px solid rgba(217, 98, 89, 110);")
+
+    def update_task_banner(self, task_summary: str) -> None:
+        if not hasattr(self, "task_banner"):
+            return
+        clean = (task_summary or "").strip()
+        self.task_banner.setVisible(bool(clean))
+        self.task_banner.setText(clean)
 
     def _toggle_drawer(self) -> None:
         if self._mode != "pill":

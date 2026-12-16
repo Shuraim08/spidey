@@ -90,8 +90,54 @@ def main() -> int:
             "  history    Open SPIDEY conversation history\n"
             "  settings   Open SPIDEY settings\n"
             "  status     Print live SPIDEY status JSON\n"
+            "  doctor     Print concise redacted diagnostic & readiness report\n"
             "  quit       Quit SPIDEY cleanly"
         )
+        return 0
+
+    if arg == "doctor":
+        import shutil
+        commit = "unknown"
+        try:
+            commit = subprocess.check_output(["git", "-C", str(PROJECT_DIR), "rev-parse", "--short", "HEAD"], text=True, timeout=2).strip()
+        except Exception:
+            pass
+        cfg_file = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ubuntu-sky" / "config.json"
+        saved_cfg = {}
+        if cfg_file.exists():
+            try:
+                saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        live_status = None
+        resp = send_ipc("status")
+        if resp:
+            try:
+                live_status = json.loads(resp)
+            except Exception:
+                pass
+        if live_status is None and _state_file().exists():
+            try:
+                live_status = json.loads(_state_file().read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        report = {
+            "commit": commit,
+            "project_dir": str(PROJECT_DIR),
+            "launcher": str(Path(__file__).resolve()),
+            "display_env": os.environ.get("XDG_SESSION_TYPE", "unknown"),
+            "display": os.environ.get("DISPLAY", ""),
+            "xwininfo_installed": bool(shutil.which("xwininfo")),
+            "saved_consent": {
+                "allow_desktop_control": saved_cfg.get("allow_desktop_control"),
+                "x11_control_consent": saved_cfg.get("x11_control_consent"),
+                "screen_stream_on_start": saved_cfg.get("screen_stream_on_start"),
+                "ai_provider": saved_cfg.get("ai_provider"),
+                "model": saved_cfg.get("model"),
+            },
+            "runtime": live_status or {"running": False, "state": "offline"},
+        }
+        print(json.dumps(report, indent=2))
         return 0
 
     if arg == "status":

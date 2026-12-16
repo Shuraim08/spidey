@@ -24,6 +24,7 @@ from ubuntu_sky.audio_io import (
     MicrophoneCapture,
     PipeWireEchoCanceller,
 )
+from ubuntu_sky.capabilities import CapabilityRegistry, CapabilityState
 from ubuntu_sky.config import APP_DIR, SkyConfig, get_log_path
 from ubuntu_sky.context_manager import ContextManager
 from ubuntu_sky.conversation_manager import ConversationTurnManager
@@ -263,6 +264,7 @@ class SpideyApp(QtCore.QObject):
 
         # Shared Phase 3 security, execution generation, approval, and desktop/browser bridge primitives
         self.coordinator = GenerationCoordinator()
+        self.capabilities = CapabilityRegistry(display_backend=self.display_info.kind.value)
         self.approvals = ApprovalStore()
         self.mutation_queue = MutationQueue(self.coordinator, maxsize=16)
         self.desktop_state = DesktopStateCache()
@@ -491,7 +493,28 @@ class SpideyApp(QtCore.QObject):
         elif not snap.locked and self._last_locked:
             self._last_locked = False
 
+    def _sync_capabilities(self, running: bool = True) -> None:
+        active_task = self.task_manager.get_active_task() if self.task_manager else None
+        self.capabilities.update(
+            display_backend=self.display_info.kind.value,
+            saved_desktop_consent=bool(self.cfg.allow_desktop_control),
+            saved_screen_consent=bool(self.cfg.screen_stream_on_start),
+            active_session=CapabilityState.READY if (running and self.live is not None) else CapabilityState.PAUSED,
+            screen_capture=CapabilityState.READY if self.screen_cap is not None else CapabilityState.PAUSED,
+            screen_sharing=CapabilityState.READY if (self.screen_cap and self.window.screen_btn.isChecked()) else CapabilityState.PAUSED,
+            mouse_input=CapabilityState.READY if (self.executor and self.executor.allow_desktop_control and self.input_ctrl) else CapabilityState.PAUSED,
+            keyboard_input=CapabilityState.READY if (self.executor and self.executor.allow_desktop_control and self.input_ctrl) else CapabilityState.PAUSED,
+            window_management=CapabilityState.READY if (self.desktop_bridge.desktop_connected or self.x11_window_manager is not None) else CapabilityState.UNAVAILABLE,
+            workspace_management=CapabilityState.READY if (self.desktop_bridge.desktop_connected or self.x11_window_manager is not None) else CapabilityState.UNAVAILABLE,
+            browser_metadata=CapabilityState.READY if self.desktop_bridge.browser_connected else CapabilityState.UNAVAILABLE,
+            gemini_connection=CapabilityState.READY if (self.live and self.live.is_connected) else CapabilityState.PAUSED,
+            microphone=CapabilityState.READY if (self.mic and self.window.mic_btn.isChecked()) else CapabilityState.PAUSED,
+            emergency_stop=bool(self.coordinator.stopped),
+            active_task_id=active_task.task_id if active_task else None,
+        )
+
     def _write_state_file(self, running: bool = True) -> None:
+        self._sync_capabilities(running=running)
         payload = {
             "running": running,
             "pid": os.getpid() if running else None,
@@ -503,8 +526,20 @@ class SpideyApp(QtCore.QObject):
             "display_backend": self.display_info.kind.value,
             "desktop_control": bool(self.executor and self.executor.allow_desktop_control and self.input_ctrl),
             "screen_sharing": bool(self.screen_cap and self.window.screen_btn.isChecked()),
+            "capabilities": self.capabilities.to_dict(),
             "ts": time.time(),
         }
+        try:
+            self.window.update_capability_strip(payload["capabilities"])
+            t = self.task_manager.get_active_task() if self.task_manager else None
+            if t and t.status in ("executing", "paused", "awaiting_confirmation", "planning"):
+                done_n = len(t.completed_steps or [])
+                tot_n = max(len(t.plan or []), done_n + len(t.pending_steps or []), 1)
+                self.window.update_task_banner(f"Active Task ({t.status} · {done_n}/{tot_n}): {t.objective}")
+            else:
+                self.window.update_task_banner("")
+        except Exception:
+            pass
         tmp = self._state_file.with_suffix(".tmp")
         try:
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -947,6 +982,7 @@ class SpideyApp(QtCore.QObject):
                 context_manager=self.context_manager,
                 task_manager=self.task_manager,
                 memory_context_provider=self.memory.retrieve_relevant_context,
+                capabilities=self.capabilities,
                 on_status=lambda st, msg: self.bridge.status_changed.emit(st, msg),
                 on_transcript=lambda r, t: self.bridge.transcript_received.emit(r, t),
                 on_mic_level=lambda l: self.bridge.mic_level_changed.emit(l),

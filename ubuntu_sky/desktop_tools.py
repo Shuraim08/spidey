@@ -702,9 +702,14 @@ class DesktopActionExecutor:
                         time.sleep(0.42)
                         self.input_ctrl.type_text(app_name, char_delay=sp["char_delay"], cancel_event=tok)
                         time.sleep(0.35)
-                        # Visibly move to and click the top GNOME Overview search result icon
-                        lx_res, ly_res = self._norm_to_logical(500.0, 195.0)
-                        self.input_ctrl.click(lx_res, ly_res, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
+                        # Dynamically locate GNOME Overview search result via AT-SPI2 before clicking
+                        from ubuntu_sky.atspi_helper import find_gnome_search_result
+                        res_pt = find_gnome_search_result(app_name)
+                        if res_pt is not None:
+                            self.input_ctrl.click(res_pt[0], res_pt[1], button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
+                        else:
+                            lx_res, ly_res = self._norm_to_logical(500.0, 195.0)
+                            self.input_ctrl.click(lx_res, ly_res, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
                         deadline = time.monotonic() + 3.0
                         while time.monotonic() < deadline:
                             if tok.is_cancelled() or self.cancel_event.is_set():
@@ -1138,12 +1143,22 @@ class DesktopActionExecutor:
                                     return self._execute_locked("open_url", {"url": url}, tok, task_id=task_id, step_index=step_index, effective_scope=effective_scope)
                                 return sw
                 ctrl = self._require_input(tok)
-                ctrl.hotkey(["ctrl", "t"])
+                from ubuntu_sky.atspi_helper import find_chrome_address_bar, find_chrome_new_tab_button
+
+                plus_pt = find_chrome_new_tab_button()
+                if plus_pt is not None:
+                    ctrl.click(plus_pt[0], plus_pt[1], button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
+                else:
+                    ctrl.hotkey(["ctrl", "t"])
                 time.sleep(0.35)
                 if url:
-                    # Click the real Chrome address bar visibly instead of decorative motion
+                    # Dynamically locate Chrome address bar via AT-SPI2, or fall back to xwininfo geometry
                     bar_clicked = False
-                    if self.router is not None and self.router.native_desktop is not None:
+                    bar_pt = find_chrome_address_bar()
+                    if bar_pt is not None:
+                        ctrl.click(bar_pt[0], bar_pt[1], button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
+                        bar_clicked = True
+                    elif self.router is not None and self.router.native_desktop is not None:
                         try:
                             snap = self.router._fresh_snapshot(tok)[0]
                             if snap and snap.focus:
@@ -1168,7 +1183,7 @@ class DesktopActionExecutor:
                     time.sleep(0.08)
                     ctrl.press_key("enter")
                 self._push_fresh_frame()
-                return {"status": "ok", "new_tab": True, "url": url or None}
+                return {"status": "ok", "new_tab": True, "url": url or None, "clicked_new_tab": plus_pt is not None}
 
             if name in ("copy_selected_text", "copy_to_clipboard"):
                 ctrl = self._require_input(tok)
