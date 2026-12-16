@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass
+from enum import IntEnum
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 LIB_PATH = Path(__file__).resolve().parent.parent / "native" / "libsky_ei.so"
+log = logging.getLogger(__name__)
 
 # Evdev button codes from <linux/input-event-codes.h>
 BTN_LEFT = 0x110
@@ -104,6 +108,22 @@ class EiRegion:
     mapping_id: str
 
 
+class _DeviceKind(IntEnum):
+    KEYBOARD = 1
+    POINTER_ABSOLUTE = 2
+    POINTER_BUTTON = 3
+    POINTER_SCROLL = 4
+
+
+class _DeviceState(IntEnum):
+    INVALID = -1
+    DISCONNECTED = 0
+    CONNECTING = 1
+    ABSENT = 2
+    PAUSED = 3
+    READY = 4
+
+
 class _LibEiBinding:
     def __init__(self) -> None:
         lib = ctypes.CDLL(str(LIB_PATH))
@@ -120,6 +140,9 @@ class _LibEiBinding:
 
         lib.sky_ei_is_ready.argtypes = [ctypes.c_void_p]
         lib.sky_ei_is_ready.restype = ctypes.c_int
+
+        lib.sky_ei_get_device_state.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.sky_ei_get_device_state.restype = ctypes.c_int
 
         lib.sky_ei_get_region_count.argtypes = [ctypes.c_void_p]
         lib.sky_ei_get_region_count.restype = ctypes.c_int
@@ -286,6 +309,9 @@ def _utf32_to_keysym(ch: str) -> Optional[int]:
 class WaylandInputController:
     """Thread-safe libei controller for visible mouse movement, clicks, scrolling, and keyboard."""
 
+    READINESS_TIMEOUT_SEC = 1.0
+    DISPATCH_TIMEOUT_MS = 50
+
     READY_CONNECTED = 1 << 0
     READY_PTR_ABS = 1 << 1
     READY_PTR_REL = 1 << 2
@@ -295,13 +321,24 @@ class WaylandInputController:
     FLAG_DISCONNECTED = 1 << 6
 
     def __init__(self, eis_fd: int) -> None:
-        self._ei = _LibEiBinding()
+        try:
+            self._ei = _LibEiBinding()
+        except (AttributeError, OSError):
+            try:
+                os.close(int(eis_fd))
+            except OSError as exc:
+                log.error("Failed to close unclaimed EIS descriptor: %s", exc)
+            raise
         self._ctx = self._ei.lib.sky_ei_create_from_fd(int(eis_fd))
         if not self._ctx:
             raise RuntimeError("Failed to initialize libei sender context from EIS fd.")
         self._lock = threading.RLock()
+        self._readiness = threading.Condition(self._lock)
         self._running = False
+        self._closed = False
         self._dispatch_thread: Optional[threading.Thread] = None
+        self._pressed_keys: set[int] = set()
+        self._pressed_buttons: set[int] = set()
         self._regions: List[EiRegion] = []
         self._xkb_keysym_map: Dict[int, Tuple[int, bool, bool]] = {}
         self._cursor_x: float = 0.0
@@ -310,11 +347,20 @@ class WaylandInputController:
 
     def start(self, timeout_sec: float = 5.0) -> int:
         """Negotiates EIS seat/devices and waits until pointer + keyboard devices are resumed."""
+        if self._closed:
+            raise RuntimeError("Cannot start a closed libei input controller.")
         deadline = time.monotonic() + timeout_sec
         needed = self.READY_CONNECTED | self.READY_PTR_ABS | self.READY_BUTTON | self.READY_KBD
         while time.monotonic() < deadline:
-            with self._lock:
-                self._ei.lib.sky_ei_poll_and_dispatch(self._ctx, 50)
+            with self._readiness:
+                poll_rc = self._ei.lib.sky_ei_poll_and_dispatch(
+                    self._ctx, self.DISPATCH_TIMEOUT_MS
+                )
+                if poll_rc < 0:
+                    state = self._device_state_locked(_DeviceKind.KEYBOARD)
+                    if state == _DeviceState.DISCONNECTED:
+                        raise self._device_error_locked(_DeviceKind.KEYBOARD, state)
+                    raise RuntimeError(f"EIS event dispatch failed: {poll_rc}.")
                 mask = self._ei.lib.sky_ei_is_ready(self._ctx)
                 if mask & self.FLAG_DISCONNECTED:
                     raise RuntimeError("EIS server disconnected during handshake.")
@@ -323,7 +369,12 @@ class WaylandInputController:
                     break
         else:
             mask = self._ei.lib.sky_ei_is_ready(self._ctx)
-            raise TimeoutError(f"Timed out waiting for EIS devices to resume (mask=0x{mask:x}).")
+            states = self.readiness_snapshot
+            raise TimeoutError(
+                "Timed out waiting for EIS input devices to resume "
+                f"(keyboard={states['keyboard']}, pointer={states['pointer_absolute']}, "
+                f"button={states['pointer_button']}, mask=0x{mask:x})."
+            )
 
         self._running = True
         self._dispatch_thread = threading.Thread(
@@ -337,6 +388,112 @@ class WaylandInputController:
             self._cursor_y = r0.y + r0.height / 2.0
             self._cursor_initialized = True
         return mask
+
+    def _device_state_locked(self, device: _DeviceKind) -> _DeviceState:
+        if self._closed or not self._ctx:
+            return _DeviceState.DISCONNECTED
+        state = self._ei.lib.sky_ei_get_device_state(self._ctx, int(device))
+        try:
+            return _DeviceState(state)
+        except ValueError:
+            return _DeviceState.INVALID
+
+    def _readiness_snapshot_locked(self) -> Tuple[_DeviceState, ...]:
+        return tuple(self._device_state_locked(device) for device in _DeviceKind)
+
+    @staticmethod
+    def _device_name(device: _DeviceKind) -> str:
+        return {
+            _DeviceKind.KEYBOARD: "Keyboard",
+            _DeviceKind.POINTER_ABSOLUTE: "Absolute pointer",
+            _DeviceKind.POINTER_BUTTON: "Pointer button",
+            _DeviceKind.POINTER_SCROLL: "Pointer scroll",
+        }[device]
+
+    def _device_error_locked(self, device: _DeviceKind, state: _DeviceState) -> RuntimeError:
+        name = self._device_name(device)
+        if self._closed or not self._ctx:
+            return RuntimeError(f"{name} unavailable: the input controller is closed.")
+        reasons = {
+            _DeviceState.INVALID: "the input controller is invalid",
+            _DeviceState.DISCONNECTED: (
+                "the EIS connection or RemoteDesktop portal session is disconnected; "
+                "reactivate SPIDEY to request a fresh authorized session"
+            ),
+            _DeviceState.CONNECTING: "the EIS connection has not completed",
+            _DeviceState.ABSENT: (
+                "the active portal session did not provide this device; "
+                "desktop-control permission may need to be granted again"
+            ),
+            _DeviceState.PAUSED: "the compositor has paused this device",
+            _DeviceState.READY: "libei rejected the input event despite the device being ready",
+        }
+        return RuntimeError(f"{name} unavailable: {reasons[state]}.")
+
+    def _wait_until_ready_locked(
+        self,
+        device: _DeviceKind,
+        timeout_sec: float,
+    ) -> None:
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while True:
+            if self._closed or not self._ctx:
+                raise RuntimeError(
+                    f"{self._device_name(device)} unavailable: the input controller is closed."
+                )
+
+            poll_rc = self._ei.lib.sky_ei_poll_and_dispatch(self._ctx, 0)
+            if poll_rc < 0:
+                state = self._device_state_locked(device)
+                if state == _DeviceState.DISCONNECTED:
+                    raise self._device_error_locked(device, state)
+                raise RuntimeError(f"EIS event dispatch failed: {poll_rc}.")
+
+            state = self._device_state_locked(device)
+            if state == _DeviceState.READY:
+                return
+            if state in (_DeviceState.DISCONNECTED, _DeviceState.INVALID):
+                raise self._device_error_locked(device, state)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                name = self._device_name(device)
+                state_text = {
+                    _DeviceState.CONNECTING: "still connecting",
+                    _DeviceState.ABSENT: "not announced by the active portal session",
+                    _DeviceState.PAUSED: "still paused by the compositor",
+                }.get(state, "not ready")
+                raise TimeoutError(
+                    f"{name} {state_text} after {timeout_sec:.1f}s; no input was sent."
+                )
+            self._readiness.wait(remaining)
+
+    def wait_until_ready(
+        self,
+        device: str = "keyboard",
+        timeout_sec: float = READINESS_TIMEOUT_SEC,
+    ) -> None:
+        """Waits for a specific authorized EIS device to be resumed, without replaying actions."""
+        device_map = {
+            "keyboard": _DeviceKind.KEYBOARD,
+            "pointer": _DeviceKind.POINTER_ABSOLUTE,
+            "button": _DeviceKind.POINTER_BUTTON,
+            "scroll": _DeviceKind.POINTER_SCROLL,
+        }
+        try:
+            kind = device_map[device]
+        except KeyError as exc:
+            raise ValueError(f"Unknown input device: {device!r}") from exc
+        with self._readiness:
+            self._wait_until_ready_locked(kind, timeout_sec)
+
+    @property
+    def readiness_snapshot(self) -> Dict[str, str]:
+        with self._readiness:
+            return {
+                device.name.lower(): self._device_state_locked(device).name.lower()
+                for device in _DeviceKind
+            }
 
     def _load_regions_and_keymap_locked(self) -> None:
         count = self._ei.lib.sky_ei_get_region_count(self._ctx)
@@ -376,11 +533,30 @@ class WaylandInputController:
 
     def _dispatch_loop(self) -> None:
         while self._running:
-            with self._lock:
+            with self._readiness:
                 if not self._ctx:
                     break
-                self._ei.lib.sky_ei_poll_and_dispatch(self._ctx, 0)
-            time.sleep(0.05)
+                previous = self._readiness_snapshot_locked()
+                poll_rc = self._ei.lib.sky_ei_poll_and_dispatch(
+                    self._ctx, self.DISPATCH_TIMEOUT_MS
+                )
+                current = self._readiness_snapshot_locked()
+                if poll_rc < 0 or current != previous:
+                    self._readiness.notify_all()
+                if poll_rc < 0:
+                    log.error("libei event dispatch failed with code %s.", poll_rc)
+                if current != previous:
+                    log.info(
+                        "libei readiness changed (keyboard=%s, pointer=%s, button=%s, scroll=%s).",
+                        current[0].name.lower(),
+                        current[1].name.lower(),
+                        current[2].name.lower(),
+                        current[3].name.lower(),
+                    )
+                if poll_rc < 0 or any(
+                    state == _DeviceState.DISCONNECTED for state in current
+                ):
+                    self._running = False
 
     @property
     def regions(self) -> List[EiRegion]:
@@ -408,12 +584,93 @@ class WaylandInputController:
         cy = min(max(float(r0.y), y), float(r0.y + r0.height - 1))
         return (cx, cy)
 
-    def move_to_raw(self, x: float, y: float) -> None:
+    def _dispatch_input_locked(
+        self,
+        device: _DeviceKind,
+        dispatch: Callable[[], int],
+    ) -> None:
+        poll_rc = self._ei.lib.sky_ei_poll_and_dispatch(self._ctx, 0)
+        if poll_rc < 0:
+            state = self._device_state_locked(device)
+            if state == _DeviceState.DISCONNECTED:
+                raise self._device_error_locked(device, state)
+            raise RuntimeError(f"EIS event dispatch failed: {poll_rc}.")
+        state = self._device_state_locked(device)
+        if state != _DeviceState.READY:
+            raise self._device_error_locked(device, state)
+        rc = dispatch()
+        if rc != 0:
+            raise self._device_error_locked(device, self._device_state_locked(device))
+
+    def _release_pressed_keys(
+        self,
+        codes: Sequence[int],
+        timeout_sec: float = READINESS_TIMEOUT_SEC,
+    ) -> None:
+        with self._readiness:
+            pending = [code for code in dict.fromkeys(codes) if code in self._pressed_keys]
+            if not pending:
+                return
+            self._wait_until_ready_locked(_DeviceKind.KEYBOARD, timeout_sec)
+            failure: Optional[Exception] = None
+            for code in reversed(pending):
+                try:
+                    self._dispatch_input_locked(
+                        _DeviceKind.KEYBOARD,
+                        lambda key=code: self._ei.lib.sky_ei_keyboard_key(
+                            self._ctx, key, False
+                        ),
+                    )
+                    self._pressed_keys.discard(code)
+                except (RuntimeError, TimeoutError) as exc:
+                    failure = failure or exc
+            if failure is not None:
+                raise RuntimeError(
+                    f"Could not release one or more pressed keyboard keys: {failure}"
+                ) from failure
+
+    def _pointer_button_event(self, button_code: int, pressed: bool) -> None:
+        if pressed:
+            with self._readiness:
+                self._dispatch_input_locked(
+                    _DeviceKind.POINTER_BUTTON,
+                    lambda: self._ei.lib.sky_ei_pointer_button(
+                        self._ctx, button_code, True
+                    ),
+                )
+                self._pressed_buttons.add(button_code)
+            return
+
+        with self._readiness:
+            if button_code not in self._pressed_buttons:
+                return
+            self._wait_until_ready_locked(
+                _DeviceKind.POINTER_BUTTON, self.READINESS_TIMEOUT_SEC
+            )
+            self._dispatch_input_locked(
+                _DeviceKind.POINTER_BUTTON,
+                lambda: self._ei.lib.sky_ei_pointer_button(
+                    self._ctx, button_code, False
+                ),
+            )
+            self._pressed_buttons.discard(button_code)
+
+    def move_to_raw(
+        self,
+        x: float,
+        y: float,
+        *,
+        readiness_timeout_sec: float = READINESS_TIMEOUT_SEC,
+    ) -> None:
         tx, ty = self._clamp_to_region(x, y)
-        with self._lock:
-            rc = self._ei.lib.sky_ei_pointer_move_abs(self._ctx, tx, ty)
-            if rc != 0:
-                raise RuntimeError("Pointer absolute device is not ready.")
+        with self._readiness:
+            self._wait_until_ready_locked(
+                _DeviceKind.POINTER_ABSOLUTE, readiness_timeout_sec
+            )
+            self._dispatch_input_locked(
+                _DeviceKind.POINTER_ABSOLUTE,
+                lambda: self._ei.lib.sky_ei_pointer_move_abs(self._ctx, tx, ty),
+            )
             self._cursor_x = tx
             self._cursor_y = ty
             self._cursor_initialized = True
@@ -427,15 +684,16 @@ class WaylandInputController:
         cancel_event: Optional[threading.Event] = None,
     ) -> bool:
         """Moves the cursor smoothly and visibly using an ease-in-out cubic curve."""
+        self.wait_until_ready("pointer")
         tx, ty = self._clamp_to_region(x, y)
         sx, sy = self._cursor_x, self._cursor_y
         if not self._cursor_initialized:
-            self.move_to_raw(tx, ty)
+            self.move_to_raw(tx, ty, readiness_timeout_sec=0.0)
             return True
 
         dist = math.hypot(tx - sx, ty - sy)
         if dist < 2.0 or duration <= 0.0 or steps <= 1:
-            self.move_to_raw(tx, ty)
+            self.move_to_raw(tx, ty, readiness_timeout_sec=0.0)
             return True
 
         step_delay = duration / float(steps)
@@ -447,7 +705,7 @@ class WaylandInputController:
             ease = 4 * t * t * t if t < 0.5 else 1 - pow(-2 * t + 2, 3) / 2.0
             nx = sx + (tx - sx) * ease
             ny = sy + (ty - sy) * ease
-            self.move_to_raw(nx, ny)
+            self.move_to_raw(nx, ny, readiness_timeout_sec=0.0)
             time.sleep(step_delay)
         return True
 
@@ -483,24 +741,15 @@ class WaylandInputController:
         btn_map = {"left": BTN_LEFT, "right": BTN_RIGHT, "middle": BTN_MIDDLE}
         code = btn_map.get(button.lower(), BTN_LEFT)
 
+        self.wait_until_ready("button")
         for i in range(max(1, clicks)):
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Click cancelled.")
-            pressed_btn = False
-            with self._lock:
-                rc1 = self._ei.lib.sky_ei_pointer_button(self._ctx, code, True)
-                if rc1 == 0:
-                    pressed_btn = True
+            self._pointer_button_event(code, True)
             try:
-                if rc1 != 0:
-                    raise RuntimeError("Pointer button device is not ready.")
                 time.sleep(0.04)
             finally:
-                if pressed_btn:
-                    with self._lock:
-                        rc2 = self._ei.lib.sky_ei_pointer_button(self._ctx, code, False)
-                    if rc2 != 0:
-                        raise RuntimeError("Pointer button release failed.")
+                self._pointer_button_event(code, False)
             if i + 1 < clicks:
                 time.sleep(0.08)
 
@@ -518,15 +767,14 @@ class WaylandInputController:
             return
         btn_map = {"left": BTN_LEFT, "right": BTN_RIGHT, "middle": BTN_MIDDLE}
         code = btn_map.get(button.lower(), BTN_LEFT)
-        with self._lock:
-            self._ei.lib.sky_ei_pointer_button(self._ctx, code, True)
+        self.wait_until_ready("button")
+        self._pointer_button_event(code, True)
         try:
             time.sleep(0.05)
             self.move_smooth(x2, y2, duration=duration, steps=30, cancel_event=cancel_event)
             time.sleep(0.04)
         finally:
-            with self._lock:
-                self._ei.lib.sky_ei_pointer_button(self._ctx, code, False)
+            self._pointer_button_event(code, False)
 
     def scroll(
         self,
@@ -540,24 +788,40 @@ class WaylandInputController:
         if x is not None and y is not None:
             if not self.move_smooth(x, y, duration=0.18, cancel_event=cancel_event):
                 return
+        self.wait_until_ready("scroll")
         step_dx = dx / float(max(1, steps))
         step_dy = dy / float(max(1, steps))
         for _ in range(max(1, steps)):
             if cancel_event is not None and cancel_event.is_set():
                 break
-            with self._lock:
-                rc = self._ei.lib.sky_ei_pointer_scroll_delta(self._ctx, step_dx, step_dy)
-                if rc != 0:
-                    raise RuntimeError("Scroll device is not ready.")
+            with self._readiness:
+                self._dispatch_input_locked(
+                    _DeviceKind.POINTER_SCROLL,
+                    lambda: self._ei.lib.sky_ei_pointer_scroll_delta(
+                        self._ctx, step_dx, step_dy
+                    ),
+                )
             time.sleep(0.018)
-        with self._lock:
-            self._ei.lib.sky_ei_pointer_scroll_stop(self._ctx, dx != 0.0, dy != 0.0)
+        with self._readiness:
+            self._dispatch_input_locked(
+                _DeviceKind.POINTER_SCROLL,
+                lambda: self._ei.lib.sky_ei_pointer_scroll_stop(
+                    self._ctx, dx != 0.0, dy != 0.0
+                ),
+            )
 
     def _key_event(self, evdev_code: int, pressed: bool) -> None:
-        with self._lock:
-            rc = self._ei.lib.sky_ei_keyboard_key(self._ctx, evdev_code, pressed)
-            if rc != 0:
-                raise RuntimeError("Keyboard device is not ready.")
+        with self._readiness:
+            if not pressed:
+                self._release_pressed_keys((evdev_code,))
+                return
+            self._dispatch_input_locked(
+                _DeviceKind.KEYBOARD,
+                lambda: self._ei.lib.sky_ei_keyboard_key(
+                    self._ctx, evdev_code, True
+                ),
+            )
+            self._pressed_keys.add(evdev_code)
 
     def _resolve_char(self, ch: str) -> Optional[Tuple[int, bool, bool]]:
         if ch == "\n":
@@ -596,6 +860,7 @@ class WaylandInputController:
             )
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Typing cancelled before start.")
+        self.wait_until_ready("keyboard")
         typed = 0
         for ch in text:
             if cancel_event is not None and cancel_event.is_set():
@@ -623,21 +888,14 @@ class WaylandInputController:
                 key_down = False
                 typed += 1
             finally:
-                if key_down:
-                    try:
-                        self._key_event(kc, False)
-                    except Exception:
-                        pass
-                if altgr_down:
-                    try:
-                        self._key_event(EVDEV_KEYS["rightalt"], False)
-                    except Exception:
-                        pass
+                pressed_for_char: List[int] = []
                 if shift_down:
-                    try:
-                        self._key_event(EVDEV_KEYS["leftshift"], False)
-                    except Exception:
-                        pass
+                    pressed_for_char.append(EVDEV_KEYS["leftshift"])
+                if altgr_down:
+                    pressed_for_char.append(EVDEV_KEYS["rightalt"])
+                if key_down:
+                    pressed_for_char.append(kc)
+                self._release_pressed_keys(pressed_for_char)
             if char_delay > 0:
                 time.sleep(char_delay)
         return typed
@@ -646,11 +904,12 @@ class WaylandInputController:
         code = EVDEV_KEYS.get(key_name.strip().lower())
         if code is None:
             raise ValueError(f"Unknown key name: {key_name!r}")
+        self.wait_until_ready("keyboard")
         self._key_event(code, True)
         try:
             time.sleep(hold_sec)
         finally:
-            self._key_event(code, False)
+            self._release_pressed_keys((code,))
 
     def hotkey(self, keys: Sequence[str]) -> None:
         """Presses a chord such as ['ctrl', 'c'] or ['super']."""
@@ -660,6 +919,7 @@ class WaylandInputController:
             if code is None:
                 raise ValueError(f"Unknown key name in shortcut: {k!r}")
             codes.append(code)
+        self.wait_until_ready("keyboard")
         pressed: List[int] = []
         try:
             for c in codes:
@@ -668,18 +928,33 @@ class WaylandInputController:
                 time.sleep(0.015)
             time.sleep(0.03)
         finally:
-            for c in reversed(pressed):
-                try:
-                    self._key_event(c, False)
-                except Exception:
-                    pass
-                time.sleep(0.01)
+            self._release_pressed_keys(pressed)
 
     def close(self) -> None:
-        self._running = False
+        with self._readiness:
+            if self._closed:
+                return
+            pressed_keys = tuple(self._pressed_keys)
+            pressed_buttons = tuple(self._pressed_buttons)
+
+        if pressed_keys:
+            try:
+                self._release_pressed_keys(pressed_keys)
+            except (RuntimeError, TimeoutError) as exc:
+                log.error("Could not release keyboard state before closing libei: %s", exc)
+        for button_code in pressed_buttons:
+            try:
+                self._pointer_button_event(button_code, False)
+            except (RuntimeError, TimeoutError) as exc:
+                log.error("Could not release pointer button before closing libei: %s", exc)
+
+        with self._readiness:
+            self._closed = True
+            self._running = False
+            self._readiness.notify_all()
         if self._dispatch_thread and self._dispatch_thread.is_alive():
             self._dispatch_thread.join(timeout=1.0)
-        with self._lock:
+        with self._readiness:
             if self._ctx:
                 self._ei.lib.sky_ei_destroy(self._ctx)
                 self._ctx = None

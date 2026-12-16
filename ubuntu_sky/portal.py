@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ REMOTE_DESKTOP_IFACE = "org.freedesktop.portal.RemoteDesktop"
 SCREENCAST_IFACE = "org.freedesktop.portal.ScreenCast"
 SESSION_IFACE = "org.freedesktop.portal.Session"
 REQUEST_IFACE = "org.freedesktop.portal.Request"
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -57,6 +59,10 @@ class DesktopPortalSession:
     @property
     def grants(self) -> Optional[PortalGrants]:
         return self._grants
+
+    @property
+    def is_open(self) -> bool:
+        return not self._closed and self._grants is not None
 
     def _next_token(self, prefix: str) -> str:
         return f"sky_{prefix}_{uuid.uuid4().hex[:12]}"
@@ -172,111 +178,110 @@ class DesktopPortalSession:
         create_tok = self._next_token("create")
 
         primary_iface = REMOTE_DESKTOP_IFACE if remote_desktop else SCREENCAST_IFACE
-        _, res = self._call_portal_request(
-            primary_iface,
-            "CreateSession",
-            GLib.Variant(
-                "(a{sv})",
-                (
-                    {
-                        "handle_token": GLib.Variant("s", create_tok),
-                        "session_handle_token": GLib.Variant("s", sess_token),
-                    },
+        try:
+            _, res = self._call_portal_request(
+                primary_iface,
+                "CreateSession",
+                GLib.Variant(
+                    "(a{sv})",
+                    (
+                        {
+                            "handle_token": GLib.Variant("s", create_tok),
+                            "session_handle_token": GLib.Variant("s", sess_token),
+                        },
+                    ),
                 ),
-            ),
-            create_tok,
-            timeout_sec=timeout_sec,
-        )
-        session_handle = str(res["session_handle"])
-
-        if remote_desktop:
-            dev_tok = self._next_token("dev")
-            dev_opts: Dict[str, GLib.Variant] = {
-                "handle_token": GLib.Variant("s", dev_tok),
-                "types": GLib.Variant("u", device_types),
-                "persist_mode": GLib.Variant("u", persist_mode),
-            }
-            if restore_token:
-                dev_opts["restore_token"] = GLib.Variant("s", restore_token)
-            self._call_portal_request(
-                REMOTE_DESKTOP_IFACE,
-                "SelectDevices",
-                GLib.Variant("(oa{sv})", (session_handle, dev_opts)),
-                dev_tok,
+                create_tok,
                 timeout_sec=timeout_sec,
             )
+            session_handle = str(res["session_handle"])
+            grants = PortalGrants(session_handle=session_handle)
+            self._grants = grants
 
-        if screencast:
-            src_tok = self._next_token("src")
-            src_opts: Dict[str, GLib.Variant] = {
-                "handle_token": GLib.Variant("s", src_tok),
-                "types": GLib.Variant("u", 1),  # 1 = MONITOR
-                "multiple": GLib.Variant("b", False),
-                "cursor_mode": GLib.Variant("u", cursor_mode),
-            }
-            if not remote_desktop:
-                src_opts["persist_mode"] = GLib.Variant("u", persist_mode)
+            if remote_desktop:
+                dev_tok = self._next_token("dev")
+                dev_opts: Dict[str, GLib.Variant] = {
+                    "handle_token": GLib.Variant("s", dev_tok),
+                    "types": GLib.Variant("u", device_types),
+                    "persist_mode": GLib.Variant("u", persist_mode),
+                }
                 if restore_token:
-                    src_opts["restore_token"] = GLib.Variant("s", restore_token)
-            self._call_portal_request(
-                SCREENCAST_IFACE,
-                "SelectSources",
-                GLib.Variant("(oa{sv})", (session_handle, src_opts)),
-                src_tok,
+                    dev_opts["restore_token"] = GLib.Variant("s", restore_token)
+                self._call_portal_request(
+                    REMOTE_DESKTOP_IFACE,
+                    "SelectDevices",
+                    GLib.Variant("(oa{sv})", (session_handle, dev_opts)),
+                    dev_tok,
+                    timeout_sec=timeout_sec,
+                )
+
+            if screencast:
+                src_tok = self._next_token("src")
+                src_opts: Dict[str, GLib.Variant] = {
+                    "handle_token": GLib.Variant("s", src_tok),
+                    "types": GLib.Variant("u", 1),  # 1 = MONITOR
+                    "multiple": GLib.Variant("b", False),
+                    "cursor_mode": GLib.Variant("u", cursor_mode),
+                }
+                if not remote_desktop:
+                    src_opts["persist_mode"] = GLib.Variant("u", persist_mode)
+                    if restore_token:
+                        src_opts["restore_token"] = GLib.Variant("s", restore_token)
+                self._call_portal_request(
+                    SCREENCAST_IFACE,
+                    "SelectSources",
+                    GLib.Variant("(oa{sv})", (session_handle, src_opts)),
+                    src_tok,
+                    timeout_sec=timeout_sec,
+                )
+
+            start_tok = self._next_token("start")
+            _, start_res = self._call_portal_request(
+                primary_iface,
+                "Start",
+                GLib.Variant(
+                    "(osa{sv})",
+                    (session_handle, parent_window, {"handle_token": GLib.Variant("s", start_tok)}),
+                ),
+                start_tok,
                 timeout_sec=timeout_sec,
             )
 
-        start_tok = self._next_token("start")
-        _, start_res = self._call_portal_request(
-            primary_iface,
-            "Start",
-            GLib.Variant(
-                "(osa{sv})",
-                (session_handle, parent_window, {"handle_token": GLib.Variant("s", start_tok)}),
-            ),
-            start_tok,
-            timeout_sec=timeout_sec,
-        )
-
-        streams: List[PortalStream] = []
-        for node_id, props in start_res.get("streams", []):
-            pos = tuple(props.get("position", (0, 0)))
-            size = tuple(props.get("size", (0, 0)))
-            streams.append(
-                PortalStream(
-                    node_id=int(node_id),
-                    position=(int(pos[0]), int(pos[1])),
-                    size=(int(size[0]), int(size[1])),
-                    source_type=int(props.get("source_type", 1)),
-                    mapping_id=str(props.get("mapping_id", "")),
+            for node_id, props in start_res.get("streams", []):
+                pos = tuple(props.get("position", (0, 0)))
+                size = tuple(props.get("size", (0, 0)))
+                grants.streams.append(
+                    PortalStream(
+                        node_id=int(node_id),
+                        position=(int(pos[0]), int(pos[1])),
+                        size=(int(size[0]), int(size[1])),
+                        source_type=int(props.get("source_type", 1)),
+                        mapping_id=str(props.get("mapping_id", "")),
+                    )
                 )
-            )
+            grants.devices = int(start_res.get("devices", 0))
+            grants.restore_token = str(start_res.get("restore_token", ""))
 
-        grants = PortalGrants(
-            session_handle=session_handle,
-            devices=int(start_res.get("devices", 0)),
-            streams=streams,
-            restore_token=str(start_res.get("restore_token", "")),
-        )
+            if screencast:
+                if not grants.streams:
+                    raise PortalError("ScreenCast started without any video streams.")
+                grants.pipewire_fd = self._open_fd(
+                    SCREENCAST_IFACE,
+                    "OpenPipeWireRemote",
+                    GLib.Variant("(oa{sv})", (session_handle, {})),
+                )
 
-        if screencast:
-            if not streams:
-                raise PortalError("ScreenCast started without any video streams.")
-            grants.pipewire_fd = self._open_fd(
-                SCREENCAST_IFACE,
-                "OpenPipeWireRemote",
-                GLib.Variant("(oa{sv})", (session_handle, {})),
-            )
+            if remote_desktop:
+                grants.eis_fd = self._open_fd(
+                    REMOTE_DESKTOP_IFACE,
+                    "ConnectToEIS",
+                    GLib.Variant("(oa{sv})", (session_handle, {})),
+                )
 
-        if remote_desktop:
-            grants.eis_fd = self._open_fd(
-                REMOTE_DESKTOP_IFACE,
-                "ConnectToEIS",
-                GLib.Variant("(oa{sv})", (session_handle, {})),
-            )
-
-        self._grants = grants
-        return grants
+            return grants
+        except Exception:
+            self.close()
+            raise
 
     def _open_fd(self, interface: str, method: str, params: GLib.Variant) -> int:
         res_variant, out_fd_list = self._bus.call_with_unix_fd_list_sync(
@@ -306,7 +311,7 @@ class DesktopPortalSession:
                 try:
                     os.close(self._grants.pipewire_fd)
                 except OSError:
-                    pass
+                    log.exception("Failed to close PipeWire portal file descriptor.")
                 self._grants.pipewire_fd = None
             # Note: eis_fd ownership is transferred to libei when passed to sky_ei_create_from_fd.
             # Only close if libei didn't take it yet (caller clears eis_fd upon handoff).
@@ -314,7 +319,7 @@ class DesktopPortalSession:
                 try:
                     os.close(self._grants.eis_fd)
                 except OSError:
-                    pass
+                    log.exception("Failed to close EIS portal file descriptor.")
                 self._grants.eis_fd = None
             try:
                 self._bus.call_sync(
@@ -328,6 +333,6 @@ class DesktopPortalSession:
                     -1,
                     None,
                 )
-            except Exception:
-                pass
+            except GLib.Error:
+                log.exception("Failed to close RemoteDesktop portal session.")
             self._grants = None

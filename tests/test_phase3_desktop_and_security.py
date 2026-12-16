@@ -29,9 +29,10 @@ from ubuntu_sky.desktop_bridge import (
 from ubuntu_sky.desktop_state import DesktopSnapshot, DesktopStateCache, resolve_window_candidates
 from ubuntu_sky.desktop_tools import DesktopActionExecutor, build_tool_declarations
 from ubuntu_sky.gemini_live import GeminiLiveSessionManager
-from ubuntu_sky.input_ei import WaylandInputController
+from ubuntu_sky.input_ei import WaylandInputController, _DeviceKind, _DeviceState
 from ubuntu_sky.intent_router import IntentRouter, derive_action_scope
 from ubuntu_sky.memory_db import MemoryStore
+from ubuntu_sky.portal import DesktopPortalSession
 from ubuntu_sky.security import (
     ActionScopeKind,
     ApprovalStore,
@@ -133,6 +134,34 @@ def _fake_bridge(snapshot: DesktopSnapshot, *, connected: bool = True, reply_ove
 
     bridge.request_desktop.side_effect = _req
     return bridge
+
+
+def _fake_input_controller(states: dict[int, _DeviceState]):
+    controller = object.__new__(WaylandInputController)
+    controller._lock = threading.RLock()
+    controller._readiness = threading.Condition(controller._lock)
+    controller._ctx = object()
+    controller._closed = False
+    controller._pressed_keys = set()
+    controller._pressed_buttons = set()
+    poll_called = threading.Event()
+    keyboard_events = MagicMock(return_value=0)
+
+    def get_state(_ctx, device):
+        return int(states[device])
+
+    def poll(_ctx, _timeout_ms):
+        poll_called.set()
+        return 0
+
+    controller._ei = SimpleNamespace(
+        lib=SimpleNamespace(
+            sky_ei_get_device_state=get_state,
+            sky_ei_poll_and_dispatch=poll,
+            sky_ei_keyboard_key=keyboard_events,
+        )
+    )
+    return controller, states, poll_called, keyboard_events
 
 
 # ==============================================================================
@@ -722,4 +751,106 @@ def test_real_desktop_and_browser_unix_bridge_hmac_handshake(tmp_path, monkeypat
         bad_c.close()
     finally:
         srv.stop()
+
+
+def test_libei_readiness_waits_for_keyboard_resume_without_blocking_pointer_state():
+    states = {int(kind): _DeviceState.ABSENT for kind in _DeviceKind}
+    states[int(_DeviceKind.KEYBOARD)] = _DeviceState.PAUSED
+    states[int(_DeviceKind.POINTER_ABSOLUTE)] = _DeviceState.READY
+    controller, states, poll_called, _ = _fake_input_controller(states)
+    outcome: list[Exception] = []
+    started = threading.Event()
+
+    def wait_for_keyboard():
+        started.set()
+        try:
+            controller.wait_until_ready("keyboard", timeout_sec=0.5)
+        except Exception as exc:
+            outcome.append(exc)
+
+    waiter = threading.Thread(target=wait_for_keyboard)
+    waiter.start()
+    assert started.wait(1.0)
+    assert poll_called.wait(1.0)
+    with controller._readiness:
+        states[int(_DeviceKind.KEYBOARD)] = _DeviceState.READY
+        controller._readiness.notify_all()
+    waiter.join(timeout=1.0)
+
+    assert not waiter.is_alive()
+    assert outcome == []
+    assert controller.readiness_snapshot["keyboard"] == "ready"
+    assert controller.readiness_snapshot["pointer_absolute"] == "ready"
+
+
+def test_libei_readiness_reports_paused_and_disconnected_devices_precisely():
+    states = {int(kind): _DeviceState.ABSENT for kind in _DeviceKind}
+    states[int(_DeviceKind.KEYBOARD)] = _DeviceState.PAUSED
+    controller, _, _, _ = _fake_input_controller(states)
+
+    with pytest.raises(TimeoutError, match="still paused by the compositor"):
+        controller.wait_until_ready("keyboard", timeout_sec=0)
+
+    states[int(_DeviceKind.KEYBOARD)] = _DeviceState.DISCONNECTED
+    with pytest.raises(RuntimeError, match="RemoteDesktop portal session is disconnected"):
+        controller.wait_until_ready("keyboard", timeout_sec=0)
+
+
+def test_libei_releases_a_pressed_key_after_resume_without_replaying_keydown():
+    states = {int(kind): _DeviceState.ABSENT for kind in _DeviceKind}
+    states[int(_DeviceKind.KEYBOARD)] = _DeviceState.PAUSED
+    controller, states, poll_called, keyboard_events = _fake_input_controller(states)
+    controller._pressed_keys.add(6)
+    controller.READINESS_TIMEOUT_SEC = 0.5
+    outcome: list[Exception] = []
+
+    def release_key():
+        try:
+            controller._key_event(6, False)
+        except Exception as exc:
+            outcome.append(exc)
+
+    releaser = threading.Thread(target=release_key)
+    releaser.start()
+    assert poll_called.wait(1.0)
+    with controller._readiness:
+        states[int(_DeviceKind.KEYBOARD)] = _DeviceState.READY
+        controller._readiness.notify_all()
+    releaser.join(timeout=1.0)
+
+    assert not releaser.is_alive()
+    assert outcome == []
+    assert controller._pressed_keys == set()
+    keyboard_events.assert_called_once_with(controller._ctx, 6, False)
+
+
+def test_portal_open_closes_partial_session_and_fds_after_eis_failure():
+    portal = object.__new__(DesktopPortalSession)
+    portal._bus = MagicMock()
+    portal._sender_token = "test"
+    portal._grants = None
+    portal._closed = False
+    portal._next_token = lambda prefix: prefix
+    portal._call_portal_request = MagicMock(
+        side_effect=[
+            (0, {"session_handle": "/session/test"}),
+            (0, {}),
+            (0, {"streams": [(12, {"position": (0, 0), "size": (640, 480)})]}),
+            (0, {"streams": [(12, {"position": (0, 0), "size": (640, 480)})]}),
+        ]
+    )
+    pipewire_fd, other_fd = os.pipe()
+    portal._open_fd = MagicMock(side_effect=[pipewire_fd, OSError("ConnectToEIS failed")])
+
+    try:
+        with pytest.raises(OSError, match="ConnectToEIS failed"):
+            portal.open(screencast=True, remote_desktop=True)
+
+        assert portal._closed is True
+        assert portal._grants is None
+        portal._bus.call_sync.assert_called_once()
+        with pytest.raises(OSError):
+            os.fstat(pipewire_fd)
+    finally:
+        os.close(other_fd)
 

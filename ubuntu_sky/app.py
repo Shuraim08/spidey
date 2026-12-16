@@ -629,6 +629,7 @@ class SpideyApp(QtCore.QObject):
         try:
             if want_screencast or want_control:
                 portal = DesktopPortalSession()
+                self.portal = portal
                 grants = portal.open(
                     screencast=want_screencast,
                     remote_desktop=want_control,
@@ -643,12 +644,14 @@ class SpideyApp(QtCore.QObject):
                     eis_fd = grants.eis_fd
                     grants.eis_fd = None
                     input_ctrl = WaylandInputController(eis_fd)
+                    self.input_ctrl = input_ctrl
                     input_ctrl.start(timeout_sec=5.0)
 
                 if want_screencast and grants.pipewire_fd is not None:
                     stream, stream_mapper = _bind_stream_to_region(grants, input_ctrl)
                     if stream is not None:
                         screen_cap = PipeWireScreenCapture(grants.pipewire_fd, stream.node_id)
+                        self.screen_cap = screen_cap
                         screen_cap.start()
                         screen_cap.wait_for_frame(timeout_sec=5.0)
 
@@ -741,7 +744,14 @@ class SpideyApp(QtCore.QObject):
                 self._preview_timer.start(1000)
             self._inactivity_timer.start()
             self.sfx.play("connected")
-            self.log.info("SPIDEY active session started (AEC=%s, model=%s, screen=%s).", aec_active, self.cfg.model, want_screencast)
+            input_state = input_ctrl.readiness_snapshot if input_ctrl else "disabled"
+            self.log.info(
+                "SPIDEY active session started (AEC=%s, model=%s, screen=%s, input=%s).",
+                aec_active,
+                self.cfg.model,
+                want_screencast,
+                input_state,
+            )
 
             # Flush any queued initial typed requests that arrived while session was initializing
             if self._pending_first_texts:

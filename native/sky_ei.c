@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <libei.h>
+#include <errno.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,6 +11,22 @@
 #include <unistd.h>
 
 #define MAX_REGIONS 16
+
+enum sky_ei_device_kind {
+    SKY_EI_DEVICE_KEYBOARD = 1,
+    SKY_EI_DEVICE_POINTER_ABSOLUTE = 2,
+    SKY_EI_DEVICE_POINTER_BUTTON = 3,
+    SKY_EI_DEVICE_POINTER_SCROLL = 4,
+};
+
+enum sky_ei_device_state {
+    SKY_EI_DEVICE_STATE_INVALID = -1,
+    SKY_EI_DEVICE_STATE_DISCONNECTED = 0,
+    SKY_EI_DEVICE_STATE_CONNECTING = 1,
+    SKY_EI_DEVICE_STATE_ABSENT = 2,
+    SKY_EI_DEVICE_STATE_PAUSED = 3,
+    SKY_EI_DEVICE_STATE_READY = 4,
+};
 
 typedef struct {
     uint32_t x;
@@ -133,6 +150,35 @@ static void handle_device_removed(sky_ei_ctx *ctx, struct ei_device *dev) {
     if (dev == ctx->kbd_dev) { ctx->kbd_resumed = false; ctx->kbd_dev = ei_device_unref(ctx->kbd_dev); }
 }
 
+static void clear_devices(sky_ei_ctx *ctx) {
+    if (ctx->ptr_abs) ctx->ptr_abs = ei_device_unref(ctx->ptr_abs);
+    if (ctx->ptr_rel) ctx->ptr_rel = ei_device_unref(ctx->ptr_rel);
+    if (ctx->button_dev) ctx->button_dev = ei_device_unref(ctx->button_dev);
+    if (ctx->scroll_dev) ctx->scroll_dev = ei_device_unref(ctx->scroll_dev);
+    if (ctx->kbd_dev) ctx->kbd_dev = ei_device_unref(ctx->kbd_dev);
+    ctx->ptr_abs_resumed = false;
+    ctx->ptr_rel_resumed = false;
+    ctx->button_resumed = false;
+    ctx->scroll_resumed = false;
+    ctx->kbd_resumed = false;
+    ctx->region_count = 0;
+    free(ctx->keymap_xkb);
+    ctx->keymap_xkb = NULL;
+    ctx->keymap_len = 0;
+}
+
+static int get_device_state(
+    sky_ei_ctx *ctx,
+    struct ei_device *device,
+    bool resumed
+) {
+    if (!ctx || !ctx->ei) return SKY_EI_DEVICE_STATE_INVALID;
+    if (ctx->disconnected) return SKY_EI_DEVICE_STATE_DISCONNECTED;
+    if (!ctx->connected) return SKY_EI_DEVICE_STATE_CONNECTING;
+    if (!device) return SKY_EI_DEVICE_STATE_ABSENT;
+    return resumed ? SKY_EI_DEVICE_STATE_READY : SKY_EI_DEVICE_STATE_PAUSED;
+}
+
 sky_ei_ctx *sky_ei_create_from_fd(int fd) {
     sky_ei_ctx *ctx = (sky_ei_ctx *)calloc(1, sizeof(sky_ei_ctx));
     if (!ctx) {
@@ -163,14 +209,25 @@ int sky_ei_get_fd(sky_ei_ctx *ctx) {
 int sky_ei_poll_and_dispatch(sky_ei_ctx *ctx, int timeout_ms) {
     if (!ctx || !ctx->ei) return -1;
 
-    if (timeout_ms != 0) {
-        struct pollfd pfd = {
-            .fd = ei_get_fd(ctx->ei),
-            .events = POLLIN,
-            .revents = 0,
-        };
-        int prc = poll(&pfd, 1, timeout_ms);
-        if (prc < 0) return -1;
+    struct pollfd pfd = {
+        .fd = ei_get_fd(ctx->ei),
+        .events = POLLIN,
+        .revents = 0,
+    };
+    int prc;
+    do {
+        prc = poll(&pfd, 1, timeout_ms);
+    } while (prc < 0 && errno == EINTR);
+    if (prc < 0) {
+        ctx->connected = false;
+        ctx->disconnected = true;
+        return -errno;
+    }
+    if (prc == 0) return 0;
+    if (pfd.revents & POLLNVAL) {
+        ctx->connected = false;
+        ctx->disconnected = true;
+        return -EBADF;
     }
 
     ei_dispatch(ctx->ei);
@@ -185,6 +242,7 @@ int sky_ei_poll_and_dispatch(sky_ei_ctx *ctx, int timeout_ms) {
                 ctx->connected = true;
                 break;
             case EI_EVENT_DISCONNECT:
+                ctx->connected = false;
                 ctx->disconnected = true;
                 break;
             case EI_EVENT_SEAT_ADDED: {
@@ -207,6 +265,7 @@ int sky_ei_poll_and_dispatch(sky_ei_ctx *ctx, int timeout_ms) {
                 struct ei_seat *seat = ei_event_get_seat(ev);
                 if (seat && seat == ctx->seat) {
                     ctx->seat = ei_seat_unref(ctx->seat);
+                    clear_devices(ctx);
                 }
                 break;
             }
@@ -235,6 +294,10 @@ int sky_ei_poll_and_dispatch(sky_ei_ctx *ctx, int timeout_ms) {
         }
         ei_event_unref(ev);
     }
+    if (pfd.revents & (POLLERR | POLLHUP)) {
+        ctx->connected = false;
+        ctx->disconnected = true;
+    }
     return processed;
 }
 
@@ -249,6 +312,22 @@ int sky_ei_is_ready(sky_ei_ctx *ctx) {
     if (ctx->kbd_dev && ctx->kbd_resumed) mask |= (1 << 5);
     if (ctx->disconnected) mask |= (1 << 6);
     return mask;
+}
+
+int sky_ei_get_device_state(sky_ei_ctx *ctx, int device_kind) {
+    if (!ctx || !ctx->ei) return SKY_EI_DEVICE_STATE_INVALID;
+    switch (device_kind) {
+        case SKY_EI_DEVICE_KEYBOARD:
+            return get_device_state(ctx, ctx->kbd_dev, ctx->kbd_resumed);
+        case SKY_EI_DEVICE_POINTER_ABSOLUTE:
+            return get_device_state(ctx, ctx->ptr_abs, ctx->ptr_abs_resumed);
+        case SKY_EI_DEVICE_POINTER_BUTTON:
+            return get_device_state(ctx, ctx->button_dev, ctx->button_resumed);
+        case SKY_EI_DEVICE_POINTER_SCROLL:
+            return get_device_state(ctx, ctx->scroll_dev, ctx->scroll_resumed);
+        default:
+            return SKY_EI_DEVICE_STATE_INVALID;
+    }
 }
 
 int sky_ei_get_region_count(sky_ei_ctx *ctx) {
