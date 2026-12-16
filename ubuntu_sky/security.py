@@ -630,9 +630,10 @@ class ActionScope:
             return False, "Conversation turn has no desktop mutation scope."
 
         if self.kind == ActionScopeKind.TASK_CONTROL:
-            if tool_name in ("task_control", "manage_task"):
-                return True, "ok"
-            return False, "Task-control turn cannot launch or inject raw GUI input directly."
+            # Allow task control plus ordinary desktop tools so "continue" / "resume" can act
+            if tool_name == "run_terminal_command":
+                return False, "General terminal execution is disabled for model proposals."
+            return True, "ok"
 
         if self.kind == ActionScopeKind.GUIDE_ONLY:
             if tool_name == "guide":
@@ -640,7 +641,7 @@ class ActionScope:
             return False, "Guidance ('show me'/'guide') turn cannot click, type, launch, or mutate UI."
 
         if self.kind == ActionScopeKind.SWITCH_ONLY:
-            if tool_name in SWITCH_TOOLS:
+            if tool_name in SWITCH_TOOLS or tool_name in ("wait_seconds", "get_screen_info"):
                 return True, "ok"
             return False, f"Switch-only scope forbids {tool_name!r} (no launch, new window, URL, shortcut, or raw input)."
 

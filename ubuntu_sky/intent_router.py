@@ -156,7 +156,8 @@ def derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
         r"\b(?:open|launch|start|close|click|double[- ]click|right[- ]click|drag|scroll|type|press|hotkey|shortcut|"
         r"switch|move|focus|restore|minimize|maximize|select|check|toggle|turn\s+(?:on|off)|create|delete|remove|edit|"
         r"download|upload|install|send|save|copy|paste|cut|rename|draw|highlight|show\s+me|guide|"
-        r"search|navigate|browse|play|calculate|compute|fill|submit|refresh|reload|write|do\s+the\s+same|that\s+one|continue|again)\b",
+        r"search|navigate|browse|play|calculate|compute|fill|submit|refresh|reload|write|read|look|see|explain|"
+        r"do\s+the\s+same|that\s+one|continue|again)\b",
         re.IGNORECASE,
     )
     if not app and not site_host and ws_num is None and not _ACTION_VERBS_RE.search(effective):

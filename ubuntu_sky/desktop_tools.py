@@ -682,6 +682,32 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status=life_st, target_ref=app_name, result=res)
                 return res
 
+            if name == "manage_window":
+                action = str(args.get("action", "")).strip().lower()
+                app_q = str(args.get("app", "")).strip()
+                if action not in ("close", "minimize", "maximize"):
+                    return {"status": "error", "message": "action must be close, minimize, or maximize."}
+                if not self.allow_desktop_control:
+                    return {"status": "denied", "message": "Desktop control is disabled."}
+                nd = self.router.native_desktop if self.router else None
+                if nd is None:
+                    return {"status": "unavailable", "message": "Window management requires active desktop backend."}
+                snap = self.router._fresh_snapshot(tok)[0]
+                if snap is None:
+                    return {"status": "unavailable", "message": "Could not inspect windows."}
+                handle = snap.focus
+                if app_q:
+                    from ubuntu_sky.desktop_state import resolve_window_candidates
+                    _hint, cands = resolve_window_candidates(snap, app_query=app_q)
+                    if cands:
+                        handle = cands[0].id
+                if not handle:
+                    return {"status": "not_found", "message": "No matching window found."}
+                fn = getattr(nd, f"{action}_window", None)
+                if fn is None:
+                    return {"status": "unsupported", "message": f"{action} not supported on current backend."}
+                return fn(handle)
+
             if name == "open_new_window":
                 app_name = str(args.get("app", args.get("app_name", ""))).strip()
                 ws_num = int(args["workspace"]) if args.get("workspace") is not None else None
@@ -1337,12 +1363,25 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="open_application",
-            description="Focus an existing allowlisted application first, or launch once only after inventory proves no window exists.",
+            description="Focus an existing application first, or launch once only after inventory proves no window exists.",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
                 "properties": {"app": {"type": "STRING"}, "workspace": {"type": "INTEGER"}},
                 "required": ["app"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="manage_window",
+            description="Close, minimize, or maximize the focused window or a named application window.",
+            behavior=behavior,
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "action": {"type": "STRING", "description": "close, minimize, or maximize"},
+                    "app": {"type": "STRING", "description": "Optional app name; defaults to focused window"},
+                },
+                "required": ["action"],
             },
         ),
         types.FunctionDeclaration(

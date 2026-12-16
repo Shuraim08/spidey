@@ -564,6 +564,44 @@ class X11WindowManager:
             time.sleep(0.01)
         return {"status": "outcome_unknown", "message": "Workspace switch was dispatched but not verified."}
 
+    def window_geometry(self, handle: str) -> Optional[tuple[int, int, int, int]]:
+        """Returns (x, y, width, height) in root X11 coordinates for a live window handle."""
+        try:
+            out = subprocess.check_output(["xwininfo", "-id", str(int(handle))], text=True, timeout=1.5)
+            vals: dict[str, int] = {}
+            for line in out.splitlines():
+                line = line.strip()
+                for key in ("Absolute upper-left X:", "Absolute upper-left Y:", "Width:", "Height:"):
+                    if line.startswith(key):
+                        vals[key] = int(line.split(":", 1)[1].strip())
+            if len(vals) == 4:
+                return (
+                    vals["Absolute upper-left X:"],
+                    vals["Absolute upper-left Y:"],
+                    vals["Width:"],
+                    vals["Height:"],
+                )
+        except Exception:
+            pass
+        return None
+
+    def close_window(self, handle: str) -> dict[str, Any]:
+        window = int(handle)
+        self.connection.send_client_message(window, "_NET_CLOSE_WINDOW", [0, 1])
+        return {"status": "dispatched", "window": handle, "operation": "close"}
+
+    def minimize_window(self, handle: str) -> dict[str, Any]:
+        window = int(handle)
+        self.connection.send_client_message(window, "WM_CHANGE_STATE", [3])  # IconicState = 3
+        return {"status": "dispatched", "window": handle, "operation": "minimize"}
+
+    def maximize_window(self, handle: str) -> dict[str, Any]:
+        window = int(handle)
+        horz = self.connection.atom("_NET_WM_STATE_MAXIMIZED_HORZ")
+        vert = self.connection.atom("_NET_WM_STATE_MAXIMIZED_VERT")
+        self.connection.send_client_message(window, "_NET_WM_STATE", [1, horz, vert, 1, 0])
+        return {"status": "dispatched", "window": handle, "operation": "maximize"}
+
     def move_window_to_workspace(self, handle: str, number: int, *, follow: bool = False) -> dict[str, Any]:
         if self._session_locked():
             return {"status": "denied", "message": "Desktop is locked."}
