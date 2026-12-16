@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <g transform="translate(8,8) scale(6.4)" fill="none" stroke="#bebebe" stroke-opacity="0.6" stroke-linecap="round" stroke-linejoin="miter" stroke-width="0.13">
+    <path d="M-0.07,-0.17 L-0.23,-0.34 L-0.13,-0.60"/>
+    <path d="M-0.09,-0.11 L-0.43,-0.20 L-0.50,-0.46 L-0.29,-0.68"/>
+    <path d="M-0.08,-0.02 L-0.28,0.10 L-0.20,0.72"/>
+    <path d="M-0.10,-0.08 L-0.57,-0.01 L-0.36,0.75"/>
+    <path d="M0.07,-0.17 L0.23,-0.34 L0.13,-0.60"/>
+    <path d="M0.09,-0.11 L0.43,-0.20 L0.50,-0.46 L0.29,-0.68"/>
+    <path d="M0.08,-0.02 L0.28,0.10 L0.20,0.72"/>
+    <path d="M0.10,-0.08 L0.57,-0.01 L0.36,0.75"/>
+    <polygon points="0,-0.30 0.12,-0.15 0,-0.02 -0.12,-0.15" fill="#bebebe" fill-opacity="0.6" stroke="none"/>
+    <polygon points="0,-0.02 0.13,0.10 0,0.46 -0.13,0.10" fill="#bebebe" fill-opacity="0.6" stroke="none"/>
+  </g>
+  <line x1="2.2" y1="13.8" x2="13.8" y2="2.2" stroke="#bebebe" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

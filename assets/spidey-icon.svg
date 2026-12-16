@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <radialGradient id="bgGrad" cx="42%" cy="35%" r="72%">
+      <stop offset="0%" stop-color="#28241E"/>
+      <stop offset="65%" stop-color="#181613"/>
+      <stop offset="100%" stop-color="#11100E"/>
+    </radialGradient>
+    <radialGradient id="auraGrad" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#D8C4A5" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#B8433B" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#B59A72" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="coreInner" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#25221D"/>
+      <stop offset="78%" stop-color="#161513"/>
+      <stop offset="100%" stop-color="#302A22"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Rounded Royal Liquid Glass tile -->
+  <rect x="12" y="12" width="232" height="232" rx="64" fill="url(#bgGrad)" stroke="#D8C4A5" stroke-opacity="0.40" stroke-width="3"/>
+
+  <!-- Outer soft energy aura & harmonic circle -->
+  <circle cx="128" cy="128" r="96" fill="url(#auraGrad)"/>
+  <path d="M128 40 C174 42, 212 78, 214 124 C216 172, 178 212, 130 214 C82 216, 42 178, 42 128 C42 78, 82 38, 128 40 Z"
+        fill="url(#coreInner)" stroke="#D8C4A5" stroke-opacity="0.72" stroke-width="2.6"/>
+  <circle cx="128" cy="128" r="70" fill="none" stroke="#B59A72" stroke-opacity="0.45" stroke-width="1.4"/>
+
+  <!-- Original faceted SPIDEY emblem centered inside the inner circular energy core -->
+  <g transform="translate(128,128) scale(64)" fill="none" stroke="#F3ECE1" stroke-linecap="round" stroke-linejoin="miter" stroke-width="0.068">
+    <!-- Left legs -->
+    <path d="M-0.06,-0.17 L-0.21,-0.34 L-0.12,-0.58"/>
+    <path d="M-0.08,-0.11 L-0.40,-0.20 L-0.46,-0.44 L-0.27,-0.66"/>
+    <path d="M-0.08,-0.02 L-0.26,0.09 L-0.19,0.71"/>
+    <path d="M-0.09,-0.08 L-0.54,-0.01 L-0.34,0.74"/>
+    <!-- Right legs -->
+    <path d="M0.06,-0.17 L0.21,-0.34 L0.12,-0.58"/>
+    <path d="M0.08,-0.11 L0.40,-0.20 L0.46,-0.44 L0.27,-0.66"/>
+    <path d="M0.08,-0.02 L0.26,0.09 L0.19,0.71"/>
+    <path d="M0.09,-0.08 L0.54,-0.01 L0.34,0.74"/>
+    <!-- Cephalothorax & Abdomen -->
+    <polygon points="0,-0.29 0.11,-0.15 0,-0.02 -0.11,-0.15" fill="#D8C4A5" stroke="#F3ECE1" stroke-width="0.045"/>
+    <polygon points="0,-0.03 0.12,0.09 0,0.44 -0.12,0.09" fill="#B8433B" stroke="#F3ECE1" stroke-width="0.045"/>
+    <polygon points="0,-0.23 0.05,-0.14 0,-0.06 -0.05,-0.14" fill="#FFFDFA" fill-opacity="0.72" stroke="none"/>
+  </g>
+
+  <!-- Subtle luminous particles -->
+  <circle cx="62" cy="82" r="3.6" fill="#FFFDFA" fill-opacity="0.82"/>
+  <circle cx="196" cy="94" r="3.0" fill="#D8C4A5" fill-opacity="0.85"/>
+  <circle cx="182" cy="186" r="3.4" fill="#FFFDFA" fill-opacity="0.75"/>
+  <circle cx="74" cy="178" r="2.8" fill="#D8C4A5" fill-opacity="0.78"/>
+</svg>

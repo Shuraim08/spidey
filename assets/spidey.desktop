@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SPIDEY
+GenericName=Intelligent Desktop Assistant
+Comment=Native Wayland voice & vision desktop assistant powered by Gemini Live
+Exec="/home/shuraim/Desktop/BABU/projects /Ubuntu-Sky/run.sh"
+Icon=spidey
+Terminal=false
+Categories=Utility;
+StartupWMClass=spidey
+Keywords=AI;Assistant;Voice;Wayland;Spidey;
+X-GNOME-UsesNotifications=true

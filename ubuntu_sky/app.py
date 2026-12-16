@@ -1,62 +1,378 @@
-"""Application controller wiring XDG Portal, PipeWire, libei, audio, Gemini Live, and UI."""
+"""SPIDEY application controller: single-instance IPC, state broadcaster, wake-word, PipeWire AEC, Gemini Live, memory, and tray."""
 
 from __future__ import annotations
 
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 import threading
+import time
 from typing import Optional
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
-from ubuntu_sky.audio_io import AudioPlayback, MicrophoneCapture
-from ubuntu_sky.config import SkyConfig
+from ubuntu_sky.audio_dsp import AudioIntelligenceProcessor
+from ubuntu_sky.audio_io import (
+    AudioPlayback,
+    MicrophoneCapture,
+    PipeWireEchoCanceller,
+)
+from ubuntu_sky.config import APP_DIR, LOG_PATH, SkyConfig
 from ubuntu_sky.desktop_tools import DesktopActionExecutor
 from ubuntu_sky.gemini_live import GeminiLiveSessionManager
 from ubuntu_sky.input_ei import WaylandInputController
+from ubuntu_sky.memory_db import MemoryStore
 from ubuntu_sky.portal import DesktopPortalSession, PortalError
 from ubuntu_sky.screen_pipewire import PipeWireScreenCapture
+from ubuntu_sky.sound_fx import SoundEffectsPlayer
+from ubuntu_sky.theme import GnomeThemeWatcher, resolve_palette
 from ubuntu_sky.ui import ConsentDialog, FloatingSkyWindow, SettingsDialog, SkyUiBridge
+from ubuntu_sky.wake_word import LocalWakeWordDetector
+
+IPC_SOCKET_NAME = "spidey-ubuntu-assistant-ipc"
+EXTENSION_UUID = "spidey@local"
 
 
-class UbuntuSkyApp(QtCore.QObject):
-    """Coordinates lifecycle of Wayland portals, audio I/O, Gemini Live, and floating UI."""
+def get_state_file_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "spidey-state.json"
+    return Path(f"/tmp/spidey-state-{os.getuid()}.json")
+
+
+def is_gnome_extension_enabled(uuid: str = EXTENSION_UUID) -> bool:
+    """Checks if the native SPIDEY GNOME Shell extension is enabled to prevent duplicate tray icons."""
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if "gnome" not in desktop:
+        return False
+    if shutil.which("gnome-extensions"):
+        try:
+            res = subprocess.run(
+                ["gnome-extensions", "info", uuid],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0 and ("Enabled: Yes" in res.stdout or "State: ACTIVE" in res.stdout or "State: ENABLED" in res.stdout):
+                return True
+        except Exception:
+            pass
+    if shutil.which("gsettings"):
+        try:
+            res = subprocess.run(
+                ["gsettings", "get", "org.gnome.shell", "enabled-extensions"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0 and uuid in res.stdout:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _setup_logging() -> logging.Logger:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("spidey")
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        handler = RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+    return logger
+
+
+class SpideyApp(QtCore.QObject):
+    """Coordinates dormant wake-word, Wayland portals, AEC audio, memory, Gemini Live, and UI modes."""
 
     def __init__(self, qt_app: QtWidgets.QApplication) -> None:
         super().__init__()
         self.qt_app = qt_app
+        self.log = _setup_logging()
         self.cfg = SkyConfig.load()
+        self.memory = MemoryStore()
+        self.current_session_id: Optional[int] = (
+            None if self.cfg.temporary_mode else self.memory.create_session("New Conversation")
+        )
+        self._current_state = "dormant"
+        self._state_file = get_state_file_path()
+
         self.bridge = SkyUiBridge()
-        self.window = FloatingSkyWindow(self.cfg, self.bridge)
+        run_cmd = f'"{APP_DIR / "run.sh"}" --activate'
+        self.window = FloatingSkyWindow(self.cfg, self.bridge, memory=self.memory, run_cmd=run_cmd)
+        self.window.apply_motion_prefs()
+
+        self.aec = PipeWireEchoCanceller()
+        self.dsp = AudioIntelligenceProcessor(
+            mic_sensitivity=self.cfg.mic_sensitivity,
+            noise_suppression=self.cfg.noise_suppression,
+            interruption_sensitivity=self.cfg.interruption_sensitivity,
+            end_of_speech_delay_ms=self.cfg.end_of_speech_delay_ms,
+            pre_roll_ms=self.cfg.pre_roll_ms,
+        )
+        self.wake_detector = LocalWakeWordDetector(
+            sensitivity=self.cfg.wake_word_sensitivity,
+            on_wake=lambda: self.bridge.wake_detected.emit(),
+        )
+        self.wake_detector.load()
 
         self.portal: Optional[DesktopPortalSession] = None
         self.screen_cap: Optional[PipeWireScreenCapture] = None
         self.input_ctrl: Optional[WaylandInputController] = None
         self.mic: Optional[MicrophoneCapture] = None
+        self.dormant_mic: Optional[MicrophoneCapture] = None
         self.speaker: Optional[AudioPlayback] = None
+        self.sfx = SoundEffectsPlayer(
+            enabled=self.cfg.sfx_enabled,
+            volume=self.cfg.sfx_volume,
+        )
         self.executor: Optional[DesktopActionExecutor] = None
         self.live: Optional[GeminiLiveSessionManager] = None
 
         self._preview_timer = QtCore.QTimer(self)
         self._preview_timer.timeout.connect(self._refresh_preview)
 
+        self._inactivity_timer = QtCore.QTimer(self)
+        self._inactivity_timer.setInterval(5000)
+        self._inactivity_timer.timeout.connect(self._check_inactivity)
+
+        self._pip_debounce = QtCore.QTimer(self)
+        self._pip_debounce.setSingleShot(True)
+        self._pip_debounce.setInterval(380)
+        self._pip_debounce.timeout.connect(self._auto_switch_pip)
+
+        self._theme_watcher = GnomeThemeWatcher(self._on_gnome_theme_changed)
+        self._theme_watcher.start()
+
+        self._ipc_server = QtNetwork.QLocalServer(self)
+        self._setup_ipc()
+        self._setup_tray()
+
         self.window.connect_requested.connect(self.start_session)
-        self.window.disconnect_requested.connect(self.stop_session)
+        self.window.disconnect_requested.connect(self.sleep_session)
         self.window.mic_toggled.connect(self._on_mic_toggled)
         self.window.screen_toggled.connect(self._on_screen_toggled)
         self.window.control_toggled.connect(self._on_control_toggled)
         self.window.stop_requested.connect(self._on_emergency_stop)
         self.window.text_submitted.connect(self._on_text_submitted)
         self.window.settings_updated.connect(self._on_settings_updated)
-        self.qt_app.aboutToQuit.connect(self.stop_session)
+        self.window.new_conversation_requested.connect(self._on_new_conversation)
+        self.window.session_selected.connect(self._on_load_session)
+        self.window.session_deleted.connect(self._on_delete_session)
+
+        self.bridge.wake_detected.connect(self._on_wake_triggered)
+        self.bridge.transcript_received.connect(self._persist_transcript)
+        self.bridge.status_changed.connect(self._on_bridge_status_for_panel)
+        self.qt_app.applicationStateChanged.connect(self._on_app_state_changed)
+        self.qt_app.aboutToQuit.connect(self.shutdown)
+
+        self._write_state_file(running=True)
+
+    def _write_state_file(self, running: bool = True) -> None:
+        payload = {
+            "running": running,
+            "pid": os.getpid() if running else None,
+            "state": self._current_state if running else "offline",
+            "mic_muted": not self.window.mic_btn.isChecked() if running else False,
+            "mode": self.window._mode if running else "pill",
+            "model": self.cfg.model,
+            "ts": time.time(),
+        }
+        tmp = self._state_file.with_suffix(".tmp")
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, self._state_file)
+        except Exception:
+            pass
+
+    @QtCore.Slot(str, str)
+    def _on_bridge_status_for_panel(self, state: str, _msg: str) -> None:
+        self._current_state = state
+        self._write_state_file(running=True)
+
+    def _setup_ipc(self) -> None:
+        QtNetwork.QLocalServer.removeServer(IPC_SOCKET_NAME)
+        if self._ipc_server.listen(IPC_SOCKET_NAME):
+            self._ipc_server.newConnection.connect(self._handle_ipc_connection)
+
+    def _handle_ipc_connection(self) -> None:
+        conn = self._ipc_server.nextPendingConnection()
+        if not conn:
+            return
+
+        def _read() -> None:
+            raw = bytes(conn.readAll()).decode("utf-8", errors="ignore").strip()
+            cmd = raw.lower()
+            reply = self._dispatch_ipc_command(cmd)
+            try:
+                conn.write((reply + "\n").encode("utf-8"))
+                conn.flush()
+                conn.waitForBytesWritten(150)
+            except Exception:
+                pass
+            conn.close()
+
+        conn.readyRead.connect(_read)
+
+    def _dispatch_ipc_command(self, cmd: str) -> str:
+        if cmd in ("status", "ping"):
+            return json.dumps(
+                {
+                    "running": True,
+                    "pid": os.getpid(),
+                    "state": self._current_state,
+                    "mic_muted": not self.window.mic_btn.isChecked(),
+                    "mode": self.window._mode,
+                    "model": self.cfg.model,
+                }
+            )
+        if cmd in ("open", "restore", "show"):
+            self.window.show()
+            self.window.set_interface_mode("pill")
+            self.window.raise_()
+            self.window.activateWindow()
+            return "ok:opened"
+        if cmd in ("activate", "toggle", "start_voice", "voice", "wake"):
+            self.window.show()
+            self.window.set_interface_mode("pill")
+            self.window.raise_()
+            if self.live is None:
+                QtCore.QTimer.singleShot(50, self.start_session)
+            return "ok:voice"
+        if cmd in ("mute", "toggle_mute"):
+            self.window.mic_btn.toggle()
+            return f"ok:muted={not self.window.mic_btn.isChecked()}"
+        if cmd in ("stop", "stop_task"):
+            self._on_emergency_stop()
+            return "ok:stopped"
+        if cmd == "history":
+            self.window.show()
+            self.window.open_history_drawer()
+            self.window.raise_()
+            self.window.activateWindow()
+            return "ok:history"
+        if cmd == "settings":
+            self.window.show()
+            self.window.raise_()
+            QtCore.QTimer.singleShot(50, self.window.open_settings_dialog)
+            return "ok:settings"
+        if cmd == "quit":
+            QtCore.QTimer.singleShot(30, self.qt_app.quit)
+            return "ok:quitting"
+        return f"error:unknown_command:{cmd}"
+
+    def _setup_tray(self) -> None:
+        self.tray: Optional[QtWidgets.QSystemTrayIcon] = None
+        if is_gnome_extension_enabled():
+            # Native GNOME Shell top-panel extension owns the panel indicator -> avoid duplicate tray icon
+            return
+        if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon_path = APP_DIR / "assets" / "spidey-icon.svg"
+        icon = QtGui.QIcon(str(icon_path)) if icon_path.exists() else self.qt_app.windowIcon()
+        tray = QtWidgets.QSystemTrayIcon(icon, self)
+        tray.setToolTip("SPIDEY · Ubuntu Wayland Assistant")
+        menu = QtWidgets.QMenu()
+        menu.addAction("Open SPIDEY", lambda: self._dispatch_ipc_command("open"))
+        menu.addAction("Start voice conversation", lambda: self._dispatch_ipc_command("start_voice"))
+        menu.addAction("Mute microphone", lambda: self._dispatch_ipc_command("toggle_mute"))
+        menu.addAction("Stop current task", lambda: self._dispatch_ipc_command("stop_task"))
+        menu.addAction("Conversation history", lambda: self._dispatch_ipc_command("history"))
+        menu.addAction("Settings", lambda: self._dispatch_ipc_command("settings"))
+        menu.addSeparator()
+        menu.addAction("Quit SPIDEY", self.qt_app.quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self._dispatch_ipc_command("open")
+            if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger
+            else None
+        )
+        tray.show()
+        self.tray = tray
 
     def show(self) -> None:
         self.window.show()
         self.window.append_feed(
             "system",
-            "Ubuntu-Sky ready on GNOME Wayland. Click 'Start Live' to grant ScreenCast + RemoteDesktop access and start talking.",
+            "SPIDEY ready on Ubuntu 24.04 GNOME Wayland. Say 'Spidey', press Ctrl+Alt+Space, or click Wake.",
         )
+        self._start_dormant_listener()
+
+    def _start_dormant_listener(self) -> None:
+        if self.live is not None:
+            return
+        if not self.cfg.wake_word_enabled or not self.wake_detector.is_available:
+            self.bridge.status_changed.emit("dormant", "Dormant · Click Wake")
+            return
+        if self.dormant_mic is not None:
+            return
+        self.wake_detector.set_sensitivity(self.cfg.wake_word_sensitivity)
+        self.wake_detector.set_enabled(self.window.mic_btn.isChecked())
+        self.dormant_mic = MicrophoneCapture(
+            device=self.cfg.mic_device or None,
+            on_audio=self._on_dormant_pcm,
+        )
+        try:
+            self.dormant_mic.set_muted(not self.window.mic_btn.isChecked())
+            self.dormant_mic.start()
+            self.bridge.status_changed.emit("dormant", "Dormant · Say 'Spidey'")
+        except Exception as exc:
+            self.log.warning("Dormant wake listener failed: %s", exc)
+            self.dormant_mic = None
+            self.bridge.status_changed.emit("dormant", "Dormant · Click Wake")
+
+    def _stop_dormant_listener(self) -> None:
+        self.wake_detector.set_enabled(False)
+        if self.dormant_mic is not None:
+            self.dormant_mic.stop()
+            self.dormant_mic = None
+
+    def _on_dormant_pcm(self, pcm_bytes: bytes, level: float) -> None:
+        self.bridge.mic_level_changed.emit(level * 0.4)
+        if pcm_bytes and self.cfg.wake_word_enabled:
+            self.wake_detector.process_pcm(pcm_bytes)
+
+    @QtCore.Slot()
+    def _on_wake_triggered(self) -> None:
+        if self.live is None:
+            self.log.info("Local 'Spidey' wake word detected.")
+            for core in (self.window.orb, self.window.pip_core, self.window.mini_core):
+                core.trigger_activation_emphasis()
+            self.start_session()
+
+    def _on_gnome_theme_changed(self, _is_dark: bool) -> None:
+        if self.cfg.theme_mode == "auto":
+            QtCore.QTimer.singleShot(
+                0, lambda: self.window.apply_palette(resolve_palette("auto"))
+            )
+
+    def _on_app_state_changed(self, state: QtCore.Qt.ApplicationState) -> None:
+        if not self.cfg.pip_auto_switch:
+            return
+        if state == QtCore.Qt.ApplicationState.ApplicationInactive:
+            self._pip_debounce.start()
+        elif state == QtCore.Qt.ApplicationState.ApplicationActive:
+            self._pip_debounce.stop()
+
+    def _auto_switch_pip(self) -> None:
+        if (
+            self.cfg.pip_auto_switch
+            and self.live is not None
+            and self.window._mode == "pill"
+            and QtWidgets.QApplication.activeModalWidget() is None
+        ):
+            self.window.set_interface_mode("pip", save=False)
+            self._write_state_file(running=True)
 
     def _confirm_from_worker(self, title: str, detail: str) -> bool:
+        self.sfx.play("permission")
         done = threading.Event()
         result_box = {"approved": False}
         self.bridge.confirm_requested.emit(title, detail, result_box, done)
@@ -69,23 +385,31 @@ class UbuntuSkyApp(QtCore.QObject):
             return
 
         if not self.cfg.resolved_api_key():
-            dlg = SettingsDialog(self.cfg, self.window)
+            dlg = SettingsDialog(
+                self.cfg,
+                self.memory,
+                self.bridge,
+                self.window._palette,
+                f'"{APP_DIR / "run.sh"}" --activate',
+                self.window,
+            )
             dlg.exec()
             if not self.cfg.resolved_api_key():
-                self.bridge.error_received.emit("Gemini API key is required before starting Live session.")
+                self.bridge.error_received.emit("Gemini API key required before waking SPIDEY.")
                 return
 
-        consent = ConsentDialog(self.cfg, self.window)
-        if consent.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            self.bridge.status_changed.emit("idle", "Consent cancelled")
-            return
+        if not self.cfg.portal_restore_token:
+            consent = ConsentDialog(self.cfg, self.window._palette, self.window)
+            if consent.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                self.bridge.status_changed.emit("dormant", "Consent cancelled")
+                return
+            self.cfg.allow_desktop_control = consent.chk_control.isChecked()
+            self.cfg.require_confirm_consequential = consent.chk_confirm.isChecked()
+            self.cfg.save()
+            self.window.ctrl_btn.setChecked(self.cfg.allow_desktop_control)
 
-        self.cfg.allow_desktop_control = consent.chk_control.isChecked()
-        self.cfg.require_confirm_consequential = consent.chk_confirm.isChecked()
-        self.cfg.save()
-        self.window.ctrl_btn.setChecked(self.cfg.allow_desktop_control)
-
-        self.bridge.status_changed.emit("connecting", "Requesting Wayland portal...")
+        self._stop_dormant_listener()
+        self.bridge.status_changed.emit("connecting", "Opening Wayland portals...")
         self.qt_app.processEvents()
 
         try:
@@ -112,10 +436,36 @@ class UbuntuSkyApp(QtCore.QObject):
                 input_ctrl = WaylandInputController(eis_fd)
                 input_ctrl.start(timeout_sec=5.0)
 
+            aec_active = False
+            if self.cfg.echo_cancellation:
+                aec_active = self.aec.start(
+                    source_master=self.cfg.mic_device,
+                    sink_master=self.cfg.speaker_device,
+                    noise_suppression=self.cfg.noise_suppression,
+                )
+            mic_dev = self.aec.source_name if aec_active else (self.cfg.mic_device or None)
+            spk_dev = self.aec.sink_name if aec_active else (self.cfg.speaker_device or None)
+
             speaker = AudioPlayback(
+                device=spk_dev,
                 on_level=lambda lvl: self.bridge.spk_level_changed.emit(lvl),
             )
             speaker.start()
+            self.sfx.speaker = speaker
+            self.sfx.enabled = self.cfg.sfx_enabled
+            self.sfx.volume = self.cfg.sfx_volume
+            self.sfx.play("activation")
+            for core in (self.window.orb, self.window.pip_core, self.window.mini_core):
+                core.trigger_activation_emphasis()
+
+            self.dsp.update_settings(
+                mic_sensitivity=self.cfg.mic_sensitivity,
+                noise_suppression=self.cfg.noise_suppression,
+                interruption_sensitivity=self.cfg.interruption_sensitivity,
+                end_of_speech_delay_ms=self.cfg.end_of_speech_delay_ms,
+                pre_roll_ms=self.cfg.pre_roll_ms,
+            )
+            self.dsp.reset()
 
             executor = DesktopActionExecutor(
                 input_ctrl,
@@ -123,10 +473,16 @@ class UbuntuSkyApp(QtCore.QObject):
                 allow_desktop_control=self.cfg.allow_desktop_control,
                 require_confirm_consequential=self.cfg.require_confirm_consequential,
                 confirm_callback=self._confirm_from_worker,
-                on_action=lambda k, s, _x, _y: self.bridge.action_logged.emit(k, s),
+                on_action=self._on_tool_action,
             )
 
-            mic = MicrophoneCapture(on_audio=lambda b, l: self._on_mic_audio(b, l))
+            mic = MicrophoneCapture(
+                device=mic_dev,
+                processor=self.dsp,
+                playback_state_provider=speaker.playback_state,
+                on_audio=lambda b, l: self._on_active_mic_level(b, l),
+                on_vad_event=lambda r: self.live.handle_vad_event(r) if self.live else None,
+            )
 
             live = GeminiLiveSessionManager(
                 self.cfg,
@@ -134,11 +490,13 @@ class UbuntuSkyApp(QtCore.QObject):
                 screen_cap,
                 mic,
                 speaker,
+                memory_context_provider=self.memory.retrieve_relevant_context,
                 on_status=lambda st, msg: self.bridge.status_changed.emit(st, msg),
                 on_transcript=lambda r, t: self.bridge.transcript_received.emit(r, t),
                 on_mic_level=lambda l: self.bridge.mic_level_changed.emit(l),
                 on_spk_level=lambda l: self.bridge.spk_level_changed.emit(l),
-                on_error=lambda err: self.bridge.error_received.emit(err),
+                on_speech_state=lambda s: self.bridge.speech_state_changed.emit(s),
+                on_error=self._on_live_error,
             )
 
             self.portal = portal
@@ -154,21 +512,56 @@ class UbuntuSkyApp(QtCore.QObject):
             live.set_screen_streaming(self.window.screen_btn.isChecked())
             live.start()
             self._preview_timer.start(1000)
+            self._inactivity_timer.start()
+            self.sfx.play("connected")
+            self.log.info("SPIDEY active session started (AEC=%s, model=%s).", aec_active, self.cfg.model)
 
         except PortalError as exc:
+            self.sfx.play("error")
             self.bridge.error_received.emit(str(exc))
-            self.bridge.status_changed.emit("idle", "Portal cancelled")
-            self.stop_session()
+            self.sleep_session(play_chime=False)
         except Exception as exc:
+            self.sfx.play("error")
+            self.log.exception("SPIDEY startup failed")
             self.bridge.error_received.emit(f"Startup failed: {exc}")
-            self.bridge.status_changed.emit("error", "Startup failed")
-            self.stop_session()
+            self.sleep_session(play_chime=False)
 
-    def _on_mic_audio(self, pcm_bytes: bytes, level: float) -> None:
-        if self.live is not None:
-            self.live.push_mic_pcm(pcm_bytes, level)
-        else:
-            self.bridge.mic_level_changed.emit(level)
+    def _on_active_mic_level(self, _pcm: bytes, level: float) -> None:
+        self.bridge.mic_level_changed.emit(level)
+
+    def _on_tool_action(self, kind: str, summary: str, _x: Optional[float], _y: Optional[float]) -> None:
+        self.bridge.action_logged.emit(kind, summary)
+        self.memory.log_task(
+            self.current_session_id,
+            kind,
+            summary,
+            "executed",
+            temporary=self.cfg.temporary_mode,
+        )
+
+    def _on_live_error(self, message: str) -> None:
+        self.log.error("Gemini Live error: %s", message)
+        self.sfx.play("error")
+        self.bridge.error_received.emit(message)
+
+    @QtCore.Slot(str, str)
+    def _persist_transcript(self, role: str, text: str) -> None:
+        if self.cfg.temporary_mode:
+            return
+        if self.current_session_id is None:
+            self.current_session_id = self.memory.create_session("New Conversation")
+        self.memory.append_message(self.current_session_id, role, text, temporary=False)
+        self.bridge.history_dirty.emit()
+
+    def _check_inactivity(self) -> None:
+        if self.live is None:
+            return
+        timeout = max(20, int(self.cfg.inactivity_timeout_sec))
+        idle_for = time.monotonic() - self.live.last_user_activity_at
+        if idle_for >= timeout and not self.speaker.playback_state()[0]:
+            self.log.info("Inactivity timeout (%ds); entering dormant sleep mode.", timeout)
+            self.window.append_feed("system", "Entering dormant mode due to inactivity.")
+            self.sleep_session(play_chime=True)
 
     @QtCore.Slot()
     def _refresh_preview(self) -> None:
@@ -182,6 +575,10 @@ class UbuntuSkyApp(QtCore.QObject):
     def _on_mic_toggled(self, enabled: bool) -> None:
         if self.mic is not None:
             self.mic.set_muted(not enabled)
+        if self.dormant_mic is not None:
+            self.dormant_mic.set_muted(not enabled)
+            self.wake_detector.set_enabled(enabled and self.cfg.wake_word_enabled)
+        self._write_state_file(running=True)
 
     @QtCore.Slot(bool)
     def _on_screen_toggled(self, enabled: bool) -> None:
@@ -199,23 +596,65 @@ class UbuntuSkyApp(QtCore.QObject):
             self.live.emergency_stop()
         elif self.executor is not None:
             self.executor.interrupt()
+        if self.speaker is not None:
+            self.speaker.flush()
 
     @QtCore.Slot(str)
     def _on_text_submitted(self, text: str) -> None:
         if self.live is None:
-            self.bridge.error_received.emit("Start Live session first to send prompts.")
-            return
-        self.live.send_text(text)
+            self.start_session()
+        if self.live is not None:
+            self.live.send_text(text)
+
+    @QtCore.Slot()
+    def _on_new_conversation(self) -> None:
+        self.window.feed.clear()
+        if not self.cfg.temporary_mode:
+            self.current_session_id = self.memory.create_session("New Conversation")
+            self.bridge.history_dirty.emit()
+        self.window.append_feed("system", "Started a fresh conversation.")
+
+    @QtCore.Slot(int)
+    def _on_load_session(self, session_id: int) -> None:
+        self.current_session_id = session_id
+        self.window.feed.clear()
+        for msg in self.memory.get_session_messages(session_id):
+            self.window.append_feed(msg.role, msg.content)
+
+    @QtCore.Slot(int)
+    def _on_delete_session(self, session_id: int) -> None:
+        self.memory.delete_session(session_id)
+        if self.current_session_id == session_id:
+            self.current_session_id = None if self.cfg.temporary_mode else self.memory.create_session()
+            self.window.feed.clear()
 
     @QtCore.Slot()
     def _on_settings_updated(self) -> None:
+        self.dsp.update_settings(
+            mic_sensitivity=self.cfg.mic_sensitivity,
+            noise_suppression=self.cfg.noise_suppression,
+            interruption_sensitivity=self.cfg.interruption_sensitivity,
+            end_of_speech_delay_ms=self.cfg.end_of_speech_delay_ms,
+            pre_roll_ms=self.cfg.pre_roll_ms,
+        )
+        self.sfx.enabled = self.cfg.sfx_enabled
+        self.sfx.volume = self.cfg.sfx_volume
+        self.wake_detector.set_sensitivity(self.cfg.wake_word_sensitivity)
         if self.executor is not None:
             self.executor.allow_desktop_control = self.cfg.allow_desktop_control
             self.executor.require_confirm_consequential = self.cfg.require_confirm_consequential
+        if self.live is None:
+            self._stop_dormant_listener()
+            self._start_dormant_listener()
+        self._write_state_file(running=True)
 
     @QtCore.Slot()
-    def stop_session(self) -> None:
+    def sleep_session(self, play_chime: bool = True) -> None:
         self._preview_timer.stop()
+        self._inactivity_timer.stop()
+        if play_chime and self.speaker is not None:
+            self.sfx.play("sleep")
+            time.sleep(0.28)
         if self.live is not None:
             self.live.stop()
             self.live = None
@@ -225,6 +664,8 @@ class UbuntuSkyApp(QtCore.QObject):
         if self.speaker is not None:
             self.speaker.stop()
             self.speaker = None
+        self.sfx.speaker = None
+        self.aec.stop()
         if self.screen_cap is not None:
             self.screen_cap.stop()
             self.screen_cap = None
@@ -235,16 +676,79 @@ class UbuntuSkyApp(QtCore.QObject):
             self.portal.close()
             self.portal = None
         self.executor = None
-        self.bridge.status_changed.emit("idle", "Ready · Wayland Native")
+        self._start_dormant_listener()
+
+    @QtCore.Slot()
+    def shutdown(self) -> None:
+        self._theme_watcher.stop()
+        self._stop_dormant_listener()
+        self.sleep_session(play_chime=False)
+        self._current_state = "offline"
+        self._write_state_file(running=False)
+        self.memory.close()
+        if self._ipc_server.isListening():
+            self._ipc_server.close()
+
+
+def _try_signal_existing_instance(cmd: str) -> Optional[str]:
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(IPC_SOCKET_NAME)
+    if sock.waitForConnected(250):
+        sock.write(cmd.encode("utf-8"))
+        sock.flush()
+        sock.waitForBytesWritten(250)
+        if sock.waitForReadyRead(400):
+            resp = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+        else:
+            resp = "ok"
+        sock.disconnectFromServer()
+        return resp
+    return None
 
 
 def main() -> int:
+    args = [a.lower() for a in sys.argv[1:]]
+    ipc_cmd = "open"
+    post_launch_cmd: Optional[str] = None
+    if "--activate" in args or "--toggle" in args or "--voice" in args:
+        ipc_cmd = "start_voice"
+        post_launch_cmd = "start_voice"
+    elif "--history" in args:
+        ipc_cmd = "history"
+        post_launch_cmd = "history"
+    elif "--settings" in args:
+        ipc_cmd = "settings"
+        post_launch_cmd = "settings"
+    elif "--mute" in args:
+        ipc_cmd = "toggle_mute"
+        post_launch_cmd = "toggle_mute"
+    elif "--stop" in args:
+        ipc_cmd = "stop_task"
+    elif "--quit" in args:
+        ipc_cmd = "quit"
+
     qt_app = QtWidgets.QApplication(sys.argv)
-    qt_app.setApplicationName("Ubuntu-Sky")
-    qt_app.setDesktopFileName("ubuntu-sky")
-    controller = UbuntuSkyApp(qt_app)
+    qt_app.setApplicationName("SPIDEY")
+    qt_app.setDesktopFileName("spidey")
+
+    resp = _try_signal_existing_instance(ipc_cmd)
+    if resp is not None:
+        return 0
+    if ipc_cmd in ("quit", "stop_task"):
+        return 0
+
+    icon_path = APP_DIR / "assets" / "spidey-icon.svg"
+    if icon_path.exists():
+        qt_app.setWindowIcon(QtGui.QIcon(str(icon_path)))
+
+    controller = SpideyApp(qt_app)
     controller.show()
+    if post_launch_cmd:
+        QtCore.QTimer.singleShot(180, lambda: controller._dispatch_ipc_command(post_launch_cmd))
     return qt_app.exec()
+
+
+UbuntuSkyApp = SpideyApp
 
 
 if __name__ == "__main__":

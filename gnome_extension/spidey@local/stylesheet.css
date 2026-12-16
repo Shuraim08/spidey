@@ -1,0 +1,45 @@
+.spidey-panel-box {
+    spacing: 2px;
+}
+
+.spidey-panel-icon {
+    icon-size: 16px;
+}
+
+.spidey-panel-arrow {
+    icon-size: 10px;
+    opacity: 0.72;
+}
+
+.spidey-state-offline {
+    opacity: 0.65;
+}
+
+.spidey-state-idle {
+    opacity: 0.95;
+}
+
+.spidey-state-listening {
+    color: #d8c4a5;
+    opacity: 1.0;
+}
+
+.spidey-state-speaking {
+    color: #f3ece1;
+    opacity: 1.0;
+}
+
+.spidey-state-executing {
+    color: #d99b43;
+    opacity: 1.0;
+}
+
+.spidey-state-muted {
+    opacity: 0.60;
+}
+
+.spidey-menu-status {
+    font-size: 11px;
+    font-weight: 600;
+    color: #d8c4a5;
+}

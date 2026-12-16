@@ -3,4 +3,7 @@ google-genai>=3.2.0
 pillow>=10.0.0
 numpy>=1.26.0
 python-dotenv>=1.0.0
+webrtcvad-wheels>=2.0.14
+keyring>=25.0.0
+vosk>=0.3.45
 pytest>=8.0.0

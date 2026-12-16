@@ -1,0 +1,7 @@
+{
+  "uuid": "spidey@local",
+  "name": "SPIDEY Top Panel Indicator",
+  "description": "Lightweight GNOME Shell 46 top-panel emblem, state indicator, and quick menu for SPIDEY",
+  "shell-version": ["45", "46", "47"],
+  "version": 1
+}

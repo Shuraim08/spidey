@@ -1,135 +1,24 @@
-"""Modern floating PySide6 interface for Ubuntu-Sky (Skydive-inspired Wayland UX)."""
+"""SPIDEY Royal Liquid Glass UI: Pill, Picture-in-Picture, Mini Orb, Expanded Drawer, and 6-Tab Settings."""
 
 from __future__ import annotations
 
-import math
 import threading
+from pathlib import Path
 from typing import Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ubuntu_sky.audio_io import list_audio_devices
 from ubuntu_sky.config import DEFAULT_VOICE_NAME, SUPPORTED_LIVE_MODELS, SkyConfig
-
-PRESET_VOICES = ["Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"]
-
-DARK_QSS = """
-QWidget#SkyRoot {
-    background: transparent;
-    font-family: "Ubuntu Sans", "Inter", "Segoe UI", sans-serif;
-}
-QFrame#PillFrame {
-    background-color: rgba(15, 21, 33, 236);
-    border: 1px solid rgba(116, 185, 255, 72);
-    border-radius: 30px;
-}
-QFrame#DrawerFrame {
-    background-color: rgba(15, 21, 33, 240);
-    border: 1px solid rgba(116, 185, 255, 58);
-    border-radius: 18px;
-}
-QLabel#TitleLabel {
-    color: #F0F6FC;
-    font-size: 13px;
-    font-weight: 700;
-}
-QLabel#StatusLabel {
-    color: #93C5FD;
-    font-size: 11px;
-    font-weight: 500;
-}
-QPushButton.IconBtn {
-    background-color: rgba(255, 255, 255, 16);
-    color: #E2E8F0;
-    border: 1px solid rgba(255, 255, 255, 24);
-    border-radius: 17px;
-    padding: 0px 12px;
-    min-height: 34px;
-    font-size: 12px;
-    font-weight: 600;
-}
-QPushButton.CircleBtn {
-    background-color: rgba(255, 255, 255, 16);
-    color: #E2E8F0;
-    border: 1px solid rgba(255, 255, 255, 24);
-    border-radius: 17px;
-    padding: 0px;
-    min-width: 34px;
-    max-width: 34px;
-    min-height: 34px;
-    max-height: 34px;
-    font-size: 13px;
-    font-weight: 600;
-}
-QPushButton.CircleBtn:hover {
-    background-color: rgba(116, 185, 255, 42);
-    border-color: rgba(116, 185, 255, 120);
-}
-QPushButton.IconBtn:hover {
-    background-color: rgba(116, 185, 255, 42);
-    border-color: rgba(116, 185, 255, 120);
-}
-QPushButton.IconBtn:checked {
-    background-color: rgba(14, 165, 233, 72);
-    border-color: rgba(56, 189, 248, 180);
-    color: #FFFFFF;
-}
-QPushButton#StopBtn {
-    background-color: rgba(220, 38, 38, 220);
-    color: #FFFFFF;
-    border: 1px solid rgba(252, 165, 165, 140);
-    border-radius: 17px;
-    padding: 0px 14px;
-    min-height: 34px;
-    font-size: 12px;
-    font-weight: 700;
-}
-QPushButton#StopBtn:hover {
-    background-color: rgba(239, 68, 68, 245);
-}
-QPushButton#ConnectBtn {
-    background-color: rgba(16, 185, 129, 200);
-    color: #FFFFFF;
-    border: 1px solid rgba(110, 231, 183, 120);
-    border-radius: 17px;
-    padding: 0px 13px;
-    min-height: 34px;
-    font-size: 12px;
-    font-weight: 700;
-}
-QPushButton#ConnectBtn:hover {
-    background-color: rgba(5, 150, 105, 235);
-}
-QPushButton#ConnectBtn[connected="true"] {
-    background-color: rgba(59, 130, 246, 180);
-    border-color: rgba(147, 197, 253, 120);
-}
-QTextEdit#FeedView {
-    background-color: rgba(9, 13, 22, 190);
-    color: #E2E8F0;
-    border: 1px solid rgba(255, 255, 255, 18);
-    border-radius: 12px;
-    padding: 8px;
-    font-size: 12px;
-}
-QLineEdit#PromptInput {
-    background-color: rgba(9, 13, 22, 220);
-    color: #F8FAFC;
-    border: 1px solid rgba(116, 185, 255, 65);
-    border-radius: 12px;
-    padding: 8px 12px;
-    font-size: 12px;
-}
-QLineEdit#PromptInput:focus {
-    border-color: #38BDF8;
-}
-QLabel#PreviewThumb {
-    background-color: rgba(9, 13, 22, 210);
-    border: 1px solid rgba(255, 255, 255, 24);
-    border-radius: 10px;
-    color: #64748B;
-    font-size: 11px;
-}
-"""
+from ubuntu_sky.energy_core import MiniWaveformBar, SpideyEnergyCore
+from ubuntu_sky.memory_db import MemoryStore
+from ubuntu_sky.theme import DARK_PALETTE, ThemePalette, build_theme_qss, resolve_palette
+from ubuntu_sky.voices import PRESET_VOICE_OPTIONS, discover_live_models_and_voices, preview_voice_async
+from ubuntu_sky.wake_word import (
+    download_vosk_model,
+    is_vosk_model_installed,
+    register_gnome_shortcut,
+)
 
 
 class SkyUiBridge(QtCore.QObject):
@@ -140,100 +29,36 @@ class SkyUiBridge(QtCore.QObject):
     action_logged = QtCore.Signal(str, str)
     mic_level_changed = QtCore.Signal(float)
     spk_level_changed = QtCore.Signal(float)
+    speech_state_changed = QtCore.Signal(bool)
     error_received = QtCore.Signal(str)
     preview_updated = QtCore.Signal(bytes)
     confirm_requested = QtCore.Signal(str, str, object, object)
-
-
-class SkyOrbWidget(QtWidgets.QWidget):
-    """Animated live sky orb reflecting mic/speaker activity and assistant state."""
-
-    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setFixedSize(40, 40)
-        self._state = "idle"
-        self._mic_level = 0.0
-        self._spk_level = 0.0
-        self._phase = 0.0
-
-        self._timer = QtCore.QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        self._timer.start(33)
-
-    def set_state(self, state: str) -> None:
-        self._state = state
-        self.update()
-
-    def set_mic_level(self, lvl: float) -> None:
-        self._mic_level = max(self._mic_level * 0.65, min(1.0, float(lvl)))
-
-    def set_spk_level(self, lvl: float) -> None:
-        self._spk_level = max(self._spk_level * 0.65, min(1.0, float(lvl)))
-
-    def _tick(self) -> None:
-        self._phase = (self._phase + 0.14) % (2.0 * math.pi)
-        self._mic_level *= 0.88
-        self._spk_level *= 0.88
-        self.update()
-
-    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        energy = max(self._mic_level, self._spk_level)
-
-        if self._state in ("error", "paused"):
-            c_outer = QtGui.QColor(239, 68, 68, 95)
-            c_core = QtGui.QColor(248, 113, 113)
-        elif self._spk_level > 0.05:
-            c_outer = QtGui.QColor(56, 189, 248, 120)
-            c_core = QtGui.QColor(125, 211, 252)
-        elif self._state == "live":
-            c_outer = QtGui.QColor(16, 185, 129, 100)
-            c_core = QtGui.QColor(52, 211, 153)
-        elif self._state in ("connecting", "reconnecting"):
-            c_outer = QtGui.QColor(245, 158, 11, 100)
-            c_core = QtGui.QColor(251, 191, 36)
-        else:
-            c_outer = QtGui.QColor(96, 165, 250, 70)
-            c_core = QtGui.QColor(59, 130, 246)
-
-        pulse = 1.0 + 0.12 * math.sin(self._phase) + 0.35 * energy
-        r_outer = min(18.5, 12.5 * pulse)
-        p.setPen(QtCore.Qt.PenStyle.NoPen)
-        p.setBrush(c_outer)
-        p.drawEllipse(QtCore.QPointF(cx, cy), r_outer, r_outer)
-
-        r_core = 8.0 + 3.0 * energy
-        grad = QtGui.QRadialGradient(cx - 2, cy - 2, r_core * 1.3)
-        grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 230))
-        grad.setColorAt(0.55, c_core)
-        grad.setColorAt(1.0, c_core.darker(140))
-        p.setBrush(grad)
-        p.drawEllipse(QtCore.QPointF(cx, cy), r_core, r_core)
+    wake_detected = QtCore.Signal()
+    history_dirty = QtCore.Signal()
 
 
 class ConsentDialog(QtWidgets.QDialog):
     """Explicit user consent prompt before starting Wayland capture and desktop control."""
 
-    def __init__(self, cfg: SkyConfig, parent: Optional[QtWidgets.QWidget] = None) -> None:
+    def __init__(self, cfg: SkyConfig, palette: ThemePalette, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Ubuntu-Sky · Consent & Permissions")
-        self.setMinimumWidth(460)
+        self.setWindowTitle("SPIDEY · Consent & Wayland Permissions")
+        self.setMinimumWidth(470)
+        self.setStyleSheet(build_theme_qss(palette))
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(12)
 
-        header = QtWidgets.QLabel("<b>Authorize Ubuntu-Sky Live Desktop Session</b>", self)
+        header = QtWidgets.QLabel("<b>Authorize SPIDEY Live Desktop Session</b>", self)
         header.setStyleSheet("font-size: 15px;")
         layout.addWidget(header)
 
         desc = QtWidgets.QLabel(
-            "Ubuntu-Sky runs natively on Wayland and will request GNOME Portal access for:\n"
+            "SPIDEY runs natively on GNOME Wayland and will request Portal permission for:\n"
             "• Screen streaming via XDG ScreenCast & PipeWire\n"
-            "• Audio conversation via microphone (16 kHz) and speaker (24 kHz) via Gemini Live API\n"
+            "• Full-duplex voice via PipeWire WebRTC echo-cancelled microphone & speaker\n"
             "• Authorized mouse & keyboard control via XDG RemoteDesktop & libei\n\n"
-            "You can press the crimson STOP button at any time to halt all desktop actions.",
+            "Press the STOP button or Escape at any moment to halt desktop actions immediately.",
             self,
         )
         desc.setWordWrap(True)
@@ -246,7 +71,7 @@ class ConsentDialog(QtWidgets.QDialog):
         layout.addWidget(self.chk_control)
 
         self.chk_confirm = QtWidgets.QCheckBox(
-            "Ask confirmation before consequential actions (commands, destructive shortcuts)",
+            "Confirm before consequential actions (commands, destructive shortcuts, deletes)",
             self,
         )
         self.chk_confirm.setChecked(cfg.require_confirm_consequential)
@@ -257,68 +82,43 @@ class ConsentDialog(QtWidgets.QDialog):
             | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
             self,
         )
-        btns.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("Continue & Grant Access")
+        btns.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("Continue & Authorize")
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
 
 
 class SettingsDialog(QtWidgets.QDialog):
-    """Configuration dialog for Gemini API key, free-tier Live models, and stream settings."""
+    """6-tab SPIDEY Settings: Appearance, Voice & Audio, Intelligence, Activation, Memory, Desktop Control."""
 
-    def __init__(self, cfg: SkyConfig, parent: Optional[QtWidgets.QWidget] = None) -> None:
+    def __init__(
+        self,
+        cfg: SkyConfig,
+        memory: Optional[MemoryStore],
+        bridge: SkyUiBridge,
+        palette: ThemePalette,
+        run_cmd: str,
+        parent: Optional[QtWidgets.QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self.cfg = cfg
-        self.setWindowTitle("Ubuntu-Sky · Settings")
-        self.setMinimumWidth(460)
+        self.memory = memory
+        self.bridge = bridge
+        self.run_cmd = run_cmd
+        self.setWindowTitle("SPIDEY · Settings")
+        self.setMinimumSize(620, 520)
+        self.setStyleSheet(build_theme_qss(palette))
 
-        form = QtWidgets.QFormLayout(self)
+        root = QtWidgets.QVBoxLayout(self)
+        self.tabs = QtWidgets.QTabWidget(self)
+        root.addWidget(self.tabs, stretch=1)
 
-        self.api_key_edit = QtWidgets.QLineEdit(cfg.gemini_api_key, self)
-        self.api_key_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("GEMINI_API_KEY (or set in environment)")
-        form.addRow("Gemini API Key:", self.api_key_edit)
-
-        self.model_combo = QtWidgets.QComboBox(self)
-        self.model_combo.setEditable(True)
-        for m in SUPPORTED_LIVE_MODELS:
-            self.model_combo.addItem(m)
-        self.model_combo.setCurrentText(cfg.model)
-        form.addRow("Gemini Live Model:", self.model_combo)
-
-        self.voice_combo = QtWidgets.QComboBox(self)
-        self.voice_combo.setEditable(True)
-        for v in PRESET_VOICES:
-            self.voice_combo.addItem(v)
-        self.voice_combo.setCurrentText(cfg.voice_name or DEFAULT_VOICE_NAME)
-        form.addRow("Voice Preset:", self.voice_combo)
-
-        self.thinking_combo = QtWidgets.QComboBox(self)
-        self.thinking_combo.addItems(["minimal", "low", "medium", "high"])
-        self.thinking_combo.setCurrentText(cfg.thinking_level)
-        form.addRow("Reasoning Level:", self.thinking_combo)
-
-        self.fps_spin = QtWidgets.QDoubleSpinBox(self)
-        self.fps_spin.setRange(0.25, 3.0)
-        self.fps_spin.setSingleStep(0.25)
-        self.fps_spin.setValue(float(cfg.screen_fps))
-        form.addRow("Screen Stream FPS:", self.fps_spin)
-
-        self.chk_proactive = QtWidgets.QCheckBox("Enable Proactive Video (gemini-4-live)", self)
-        self.chk_proactive.setChecked(cfg.proactive_video)
-        form.addRow("", self.chk_proactive)
-
-        self.chk_control = QtWidgets.QCheckBox("Allow desktop mouse & keyboard control", self)
-        self.chk_control.setChecked(cfg.allow_desktop_control)
-        form.addRow("", self.chk_control)
-
-        self.chk_confirm = QtWidgets.QCheckBox("Require confirmation for consequential actions", self)
-        self.chk_confirm.setChecked(cfg.require_confirm_consequential)
-        form.addRow("", self.chk_confirm)
-
-        self.reset_token_btn = QtWidgets.QPushButton("Clear Saved Portal Consent Token", self)
-        self.reset_token_btn.clicked.connect(self._clear_restore_token)
-        form.addRow("Portal Consent:", self.reset_token_btn)
+        self._build_appearance_tab()
+        self._build_audio_tab()
+        self._build_intelligence_tab()
+        self._build_activation_tab()
+        self._build_memory_tab()
+        self._build_desktop_tab()
 
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Save
@@ -327,28 +127,476 @@ class SettingsDialog(QtWidgets.QDialog):
         )
         btns.accepted.connect(self._save_and_accept)
         btns.rejected.connect(self.reject)
-        form.addRow(btns)
+        root.addWidget(btns)
+
+        self.bridge.mic_level_changed.connect(self._on_live_mic_level)
+        self.bridge.speech_state_changed.connect(self._on_live_speech_state)
+
+    def _build_appearance_tab(self) -> None:
+        w = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(w)
+
+        self.theme_combo = QtWidgets.QComboBox()
+        self.theme_combo.addItems(["auto", "light", "dark"])
+        self.theme_combo.setCurrentText(self.cfg.theme_mode)
+        form.addRow("Theme:", self.theme_combo)
+
+        self.mode_combo = QtWidgets.QComboBox()
+        self.mode_combo.addItems(["pill", "pip", "orb"])
+        self.mode_combo.setCurrentText(self.cfg.interface_mode)
+        form.addRow("Default Interface Mode:", self.mode_combo)
+
+        self.pip_size_spin = QtWidgets.QSpinBox()
+        self.pip_size_spin.setRange(160, 340)
+        self.pip_size_spin.setSingleStep(10)
+        self.pip_size_spin.setSuffix(" px")
+        self.pip_size_spin.setValue(int(self.cfg.pip_size))
+        form.addRow("Picture-in-Picture Size:", self.pip_size_spin)
+
+        self.chk_pip_auto = QtWidgets.QCheckBox("Auto-switch to PiP when moving to another app")
+        self.chk_pip_auto.setChecked(self.cfg.pip_auto_switch)
+        form.addRow("", self.chk_pip_auto)
+
+        self.anim_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.anim_slider.setRange(20, 150)
+        self.anim_slider.setValue(int(self.cfg.animation_intensity * 100))
+        form.addRow("Animation Intensity:", self.anim_slider)
+
+        self.chk_reduced_motion = QtWidgets.QCheckBox("Reduced-motion mode (minimal CPU)")
+        self.chk_reduced_motion.setChecked(self.cfg.reduced_motion)
+        form.addRow("", self.chk_reduced_motion)
+
+        self.tabs.addTab(w, "Appearance")
+
+    def _build_audio_tab(self) -> None:
+        w = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(w)
+
+        # Voice selection + Audition button
+        v_row = QtWidgets.QHBoxLayout()
+        self.voice_combo = QtWidgets.QComboBox()
+        self.voice_combo.setEditable(True)
+        for v in PRESET_VOICE_OPTIONS:
+            tag = " (Recommended)" if v.recommended else ""
+            self.voice_combo.addItem(f"{v.name}{tag}", v.name)
+        idx = self.voice_combo.findData(self.cfg.voice_name)
+        if idx >= 0:
+            self.voice_combo.setCurrentIndex(idx)
+        else:
+            self.voice_combo.setCurrentText(self.cfg.voice_name or DEFAULT_VOICE_NAME)
+        self.preview_voice_btn = QtWidgets.QPushButton("Preview Voice")
+        self.preview_voice_btn.clicked.connect(self._on_preview_voice)
+        v_row.addWidget(self.voice_combo, stretch=1)
+        v_row.addWidget(self.preview_voice_btn)
+        form.addRow("Assistant Voice:", v_row)
+
+        self.voice_note_lbl = QtWidgets.QLabel("Young warm conversational delivery · English, Hindi, Urdu")
+        self.voice_note_lbl.setObjectName("MutedLabel")
+        form.addRow("", self.voice_note_lbl)
+
+        mics, speakers = list_audio_devices()
+        self.mic_combo = QtWidgets.QComboBox()
+        self.mic_combo.addItem("System Default", "")
+        for d in mics:
+            self.mic_combo.addItem(d.description, d.name)
+        m_idx = self.mic_combo.findData(self.cfg.mic_device)
+        if m_idx >= 0:
+            self.mic_combo.setCurrentIndex(m_idx)
+        form.addRow("Microphone Input:", self.mic_combo)
+
+        self.spk_combo = QtWidgets.QComboBox()
+        self.spk_combo.addItem("System Default", "")
+        for d in speakers:
+            self.spk_combo.addItem(d.description, d.name)
+        s_idx = self.spk_combo.findData(self.cfg.speaker_device)
+        if s_idx >= 0:
+            self.spk_combo.setCurrentIndex(s_idx)
+        form.addRow("Speaker Output:", self.spk_combo)
+
+        self.mic_sens_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.mic_sens_slider.setRange(10, 100)
+        self.mic_sens_slider.setValue(int(self.cfg.mic_sensitivity * 100))
+        form.addRow("Microphone Sensitivity:", self.mic_sens_slider)
+
+        self.int_sens_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.int_sens_slider.setRange(10, 100)
+        self.int_sens_slider.setValue(int(self.cfg.interruption_sensitivity * 100))
+        form.addRow("Interruption Sensitivity:", self.int_sens_slider)
+
+        self.eot_spin = QtWidgets.QSpinBox()
+        self.eot_spin.setRange(400, 2200)
+        self.eot_spin.setSingleStep(50)
+        self.eot_spin.setSuffix(" ms")
+        self.eot_spin.setValue(int(self.cfg.end_of_speech_delay_ms))
+        form.addRow("End-of-Speech Delay:", self.eot_spin)
+
+        self.chk_aec = QtWidgets.QCheckBox("WebRTC Acoustic Echo Cancellation (PipeWire speaker reference)")
+        self.chk_aec.setChecked(self.cfg.echo_cancellation)
+        form.addRow("", self.chk_aec)
+
+        self.chk_ns = QtWidgets.QCheckBox("Noise Suppression + Adaptive Noise Floor")
+        self.chk_ns.setChecked(self.cfg.noise_suppression)
+        form.addRow("", self.chk_ns)
+
+        self.chk_client_vad = QtWidgets.QCheckBox("Strict Client-Controlled VAD (activity_start / activity_end)")
+        self.chk_client_vad.setChecked(self.cfg.use_client_vad_control)
+        form.addRow("", self.chk_client_vad)
+
+        sfx_row = QtWidgets.QHBoxLayout()
+        self.chk_sfx = QtWidgets.QCheckBox("UI Chimes")
+        self.chk_sfx.setChecked(self.cfg.sfx_enabled)
+        self.sfx_vol_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.sfx_vol_slider.setRange(0, 100)
+        self.sfx_vol_slider.setValue(int(self.cfg.sfx_volume * 100))
+        sfx_row.addWidget(self.chk_sfx)
+        sfx_row.addWidget(self.sfx_vol_slider, stretch=1)
+        form.addRow("Sound Effects:", sfx_row)
+
+        # Live Mic Level & Speech-Detected Indicator
+        live_row = QtWidgets.QHBoxLayout()
+        self.mic_meter = QtWidgets.QProgressBar()
+        self.mic_meter.setRange(0, 100)
+        self.mic_meter.setTextVisible(False)
+        self.mic_meter.setFixedHeight(12)
+        self.speech_badge = QtWidgets.QLabel("Silence")
+        self.speech_badge.setFixedWidth(110)
+        live_row.addWidget(self.mic_meter, stretch=1)
+        live_row.addWidget(self.speech_badge)
+        form.addRow("Live Mic / VAD:", live_row)
+
+        self.tabs.addTab(w, "Voice & Audio")
+
+    def _build_intelligence_tab(self) -> None:
+        w = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(w)
+
+        self.api_key_edit = QtWidgets.QLineEdit(self.cfg.resolved_api_key())
+        self.api_key_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.api_key_edit.setPlaceholderText("Stored in GNOME Keyring / GEMINI_API_KEY")
+        form.addRow("Gemini API Key:", self.api_key_edit)
+
+        m_row = QtWidgets.QHBoxLayout()
+        self.model_combo = QtWidgets.QComboBox()
+        self.model_combo.setEditable(True)
+        for m in SUPPORTED_LIVE_MODELS:
+            self.model_combo.addItem(m)
+        self.model_combo.setCurrentText(self.cfg.model)
+        self.discover_btn = QtWidgets.QPushButton("Discover")
+        self.discover_btn.clicked.connect(self._on_discover_models)
+        m_row.addWidget(self.model_combo, stretch=1)
+        m_row.addWidget(self.discover_btn)
+        form.addRow("Gemini Live Model:", m_row)
+
+        self.thinking_combo = QtWidgets.QComboBox()
+        self.thinking_combo.addItems(["minimal", "low", "medium", "high"])
+        self.thinking_combo.setCurrentText(self.cfg.thinking_level)
+        form.addRow("Reasoning Level:", self.thinking_combo)
+
+        self.fps_spin = QtWidgets.QDoubleSpinBox()
+        self.fps_spin.setRange(0.25, 3.0)
+        self.fps_spin.setSingleStep(0.25)
+        self.fps_spin.setValue(float(self.cfg.screen_fps))
+        form.addRow("Screen Stream FPS:", self.fps_spin)
+
+        self.chk_adaptive_fps = QtWidgets.QCheckBox("Adaptive screen rate (skip unchanged frames to save quota)")
+        self.chk_adaptive_fps.setChecked(self.cfg.adaptive_screen_fps)
+        form.addRow("", self.chk_adaptive_fps)
+
+        self.chk_proactive = QtWidgets.QCheckBox("Enable Proactive Video (gemini-4-live)")
+        self.chk_proactive.setChecked(self.cfg.proactive_video)
+        form.addRow("", self.chk_proactive)
+
+        self.intel_status_lbl = QtWidgets.QLabel(
+            "Free-tier priority: gemini-4-live · 128K input / 64K output · Session compression active"
+        )
+        self.intel_status_lbl.setWordWrap(True)
+        self.intel_status_lbl.setObjectName("MutedLabel")
+        form.addRow("Quota & Status:", self.intel_status_lbl)
+
+        self.tabs.addTab(w, "Intelligence")
+
+    def _build_activation_tab(self) -> None:
+        w = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(w)
+
+        self.chk_wake = QtWidgets.QCheckBox("Enable local 'Spidey' wake word (0 API quota while dormant)")
+        self.chk_wake.setChecked(self.cfg.wake_word_enabled)
+        form.addRow("", self.chk_wake)
+
+        self.wake_sens_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.wake_sens_slider.setRange(10, 100)
+        self.wake_sens_slider.setValue(int(self.cfg.wake_word_sensitivity * 100))
+        form.addRow("Wake-Word Sensitivity:", self.wake_sens_slider)
+
+        wk_row = QtWidgets.QHBoxLayout()
+        self.vosk_status_lbl = QtWidgets.QLabel(
+            "Installed (ready offline)" if is_vosk_model_installed() else "Not installed (~40 MB)"
+        )
+        self.vosk_dl_btn = QtWidgets.QPushButton("Download Model")
+        self.vosk_dl_btn.setEnabled(not is_vosk_model_installed())
+        self.vosk_dl_btn.clicked.connect(self._on_download_vosk)
+        wk_row.addWidget(self.vosk_status_lbl, stretch=1)
+        wk_row.addWidget(self.vosk_dl_btn)
+        form.addRow("Local Wake Model:", wk_row)
+
+        sc_row = QtWidgets.QHBoxLayout()
+        self.shortcut_edit = QtWidgets.QLineEdit(self.cfg.global_shortcut)
+        self.reg_shortcut_btn = QtWidgets.QPushButton("Register GNOME Shortcut")
+        self.reg_shortcut_btn.clicked.connect(self._on_register_shortcut)
+        sc_row.addWidget(self.shortcut_edit, stretch=1)
+        sc_row.addWidget(self.reg_shortcut_btn)
+        form.addRow("Global Shortcut:", sc_row)
+
+        self.shortcut_note_lbl = QtWidgets.QLabel("Default: <Control><Alt>space (checks GNOME conflicts)")
+        self.shortcut_note_lbl.setObjectName("MutedLabel")
+        form.addRow("", self.shortcut_note_lbl)
+
+        self.inactivity_spin = QtWidgets.QSpinBox()
+        self.inactivity_spin.setRange(20, 900)
+        self.inactivity_spin.setSingleStep(15)
+        self.inactivity_spin.setSuffix(" sec")
+        self.inactivity_spin.setValue(int(self.cfg.inactivity_timeout_sec))
+        form.addRow("Sleep Inactivity Timeout:", self.inactivity_spin)
+
+        self.chk_autostart = QtWidgets.QCheckBox("Launch manually from Applications menu (auto-start off)")
+        self.chk_autostart.setChecked(not self.cfg.auto_start_enabled)
+        self.chk_autostart.setEnabled(False)
+        form.addRow("Startup:", self.chk_autostart)
+
+        self.tabs.addTab(w, "Activation")
+
+    def _build_memory_tab(self) -> None:
+        w = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(w)
+
+        self.chk_temp_mode = QtWidgets.QCheckBox("Temporary conversation mode (do not save messages or facts)")
+        self.chk_temp_mode.setChecked(self.cfg.temporary_mode)
+        layout.addWidget(self.chk_temp_mode)
+
+        add_row = QtWidgets.QHBoxLayout()
+        self.fact_input = QtWidgets.QLineEdit()
+        self.fact_input.setPlaceholderText("Add a remembered fact or preference...")
+        self.add_fact_btn = QtWidgets.QPushButton("Remember")
+        self.add_fact_btn.clicked.connect(self._on_add_fact)
+        add_row.addWidget(self.fact_input, stretch=1)
+        add_row.addWidget(self.add_fact_btn)
+        layout.addLayout(add_row)
+
+        self.facts_list = QtWidgets.QListWidget()
+        layout.addWidget(self.facts_list, stretch=1)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        self.del_fact_btn = QtWidgets.QPushButton("Delete Selected Fact")
+        self.del_fact_btn.clicked.connect(self._on_delete_fact)
+        self.export_btn = QtWidgets.QPushButton("Export History (.md)")
+        self.export_btn.clicked.connect(self._on_export_memory)
+        self.clear_mem_btn = QtWidgets.QPushButton("Clear All Memory")
+        self.clear_mem_btn.clicked.connect(self._on_clear_memory)
+        btn_row.addWidget(self.del_fact_btn)
+        btn_row.addWidget(self.export_btn)
+        btn_row.addWidget(self.clear_mem_btn)
+        layout.addLayout(btn_row)
+
+        self._reload_facts()
+        self.tabs.addTab(w, "Memory")
+
+    def _build_desktop_tab(self) -> None:
+        w = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(w)
+
+        self.chk_screen_start = QtWidgets.QCheckBox("Start PipeWire screen sharing when waking/connecting")
+        self.chk_screen_start.setChecked(self.cfg.screen_stream_on_start)
+        form.addRow("", self.chk_screen_start)
+
+        self.chk_control = QtWidgets.QCheckBox("Allow autonomous mouse & keyboard control (libei)")
+        self.chk_control.setChecked(self.cfg.allow_desktop_control)
+        form.addRow("", self.chk_control)
+
+        self.chk_confirm = QtWidgets.QCheckBox("Require confirmation before consequential actions")
+        self.chk_confirm.setChecked(self.cfg.require_confirm_consequential)
+        form.addRow("", self.chk_confirm)
+
+        self.reset_token_btn = QtWidgets.QPushButton("Clear Saved Portal Consent Token")
+        self.reset_token_btn.clicked.connect(self._clear_restore_token)
+        form.addRow("Wayland Portal:", self.reset_token_btn)
+
+        stop_lbl = QtWidgets.QLabel("Emergency Stop: Crimson STOP button or Escape key (immediate, bypasses VAD)")
+        stop_lbl.setWordWrap(True)
+        stop_lbl.setObjectName("MutedLabel")
+        form.addRow("Safety:", stop_lbl)
+
+        self.tabs.addTab(w, "Desktop Control")
+
+    def _reload_facts(self) -> None:
+        self.facts_list.clear()
+        if self.memory is None:
+            return
+        for f in self.memory.list_facts(limit=100):
+            item = QtWidgets.QListWidgetItem(f"[{f.category}] {f.content}")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, f.id)
+            self.facts_list.addItem(item)
+
+    def _on_add_fact(self) -> None:
+        if self.memory is None:
+            return
+        txt = self.fact_input.text().strip()
+        if not txt:
+            return
+        self.memory.upsert_fact(f"user_{abs(hash(txt)) % 100000}", txt, category="manual")
+        self.fact_input.clear()
+        self._reload_facts()
+        self.bridge.history_dirty.emit()
+
+    def _on_delete_fact(self) -> None:
+        if self.memory is None:
+            return
+        item = self.facts_list.currentItem()
+        if not item:
+            return
+        fid = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if fid is not None:
+            self.memory.delete_fact(int(fid))
+            self._reload_facts()
+            self.bridge.history_dirty.emit()
+
+    def _on_export_memory(self) -> None:
+        if self.memory is None:
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export SPIDEY Memory", str(Path.home() / "spidey_history.md"), "Markdown (*.md);;JSON (*.json)"
+        )
+        if not path:
+            return
+        fmt = "json" if path.endswith(".json") else "markdown"
+        Path(path).write_text(self.memory.export_history(fmt=fmt), encoding="utf-8")
+
+    def _on_clear_memory(self) -> None:
+        if self.memory is None:
+            return
+        ans = QtWidgets.QMessageBox.question(
+            self, "Clear All Memory", "Permanently delete all saved conversations and remembered facts?"
+        )
+        if ans == QtWidgets.QMessageBox.StandardButton.Yes:
+            self.memory.clear_all_memory()
+            self._reload_facts()
+            self.bridge.history_dirty.emit()
+
+    def _on_preview_voice(self) -> None:
+        vname = self.voice_combo.currentData() or self.voice_combo.currentText().split(" (")[0].strip()
+        self.preview_voice_btn.setEnabled(False)
+        self.voice_note_lbl.setText(f"Auditioning '{vname}'...")
+
+        def _done(_ok: bool, msg: str) -> None:
+            QtCore.QTimer.singleShot(
+                0,
+                lambda: (
+                    self.preview_voice_btn.setEnabled(True),
+                    self.voice_note_lbl.setText(msg),
+                ),
+            )
+
+        preview_voice_async(
+            api_key=self.api_key_edit.text().strip() or self.cfg.resolved_api_key(),
+            model=self.model_combo.currentText().strip(),
+            voice_name=vname,
+            speaker_device=str(self.spk_combo.currentData() or ""),
+            on_done=_done,
+        )
+
+    def _on_discover_models(self) -> None:
+        key = self.api_key_edit.text().strip() or self.cfg.resolved_api_key()
+        models, voices = discover_live_models_and_voices(key)
+        cur_m = self.model_combo.currentText()
+        self.model_combo.clear()
+        for m in models:
+            self.model_combo.addItem(m)
+        self.model_combo.setCurrentText(cur_m)
+        self.intel_status_lbl.setText(f"Discovered {len(models)} Live model(s) & {len(voices)} voice(s).")
+
+    def _on_download_vosk(self) -> None:
+        self.vosk_dl_btn.setEnabled(False)
+        self.vosk_status_lbl.setText("Downloading...")
+
+        def _dl() -> None:
+            try:
+                download_vosk_model()
+                QtCore.QTimer.singleShot(0, lambda: self.vosk_status_lbl.setText("Installed (ready offline)"))
+            except Exception as exc:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: (
+                        self.vosk_status_lbl.setText(f"Download failed: {exc}"),
+                        self.vosk_dl_btn.setEnabled(True),
+                    ),
+                )
+
+        threading.Thread(target=_dl, daemon=True).start()
+
+    def _on_register_shortcut(self) -> None:
+        accel = self.shortcut_edit.text().strip()
+        ok, msg = register_gnome_shortcut(accel, self.run_cmd)
+        self.shortcut_note_lbl.setText(msg)
+        if not ok:
+            QtWidgets.QMessageBox.warning(self, "Global Shortcut", msg)
 
     def _clear_restore_token(self) -> None:
         self.cfg.portal_restore_token = ""
         self.reset_token_btn.setText("Cleared (will prompt next connect)")
         self.reset_token_btn.setEnabled(False)
 
+    @QtCore.Slot(float)
+    def _on_live_mic_level(self, lvl: float) -> None:
+        self.mic_meter.setValue(int(max(0.0, min(1.0, lvl)) * 100))
+
+    @QtCore.Slot(bool)
+    def _on_live_speech_state(self, active: bool) -> None:
+        self.speech_badge.setText("Speech Active" if active else "Silence")
+
     def _save_and_accept(self) -> None:
+        self.cfg.theme_mode = self.theme_combo.currentText()
+        self.cfg.interface_mode = self.mode_combo.currentText()
+        self.cfg.pip_size = int(self.pip_size_spin.value())
+        self.cfg.pip_auto_switch = self.chk_pip_auto.isChecked()
+        self.cfg.animation_intensity = self.anim_slider.value() / 100.0
+        self.cfg.reduced_motion = self.chk_reduced_motion.isChecked()
+
+        v_data = self.voice_combo.currentData()
+        self.cfg.voice_name = str(v_data or self.voice_combo.currentText().split(" (")[0].strip() or DEFAULT_VOICE_NAME)
+        self.cfg.mic_device = str(self.mic_combo.currentData() or "")
+        self.cfg.speaker_device = str(self.spk_combo.currentData() or "")
+        self.cfg.mic_sensitivity = self.mic_sens_slider.value() / 100.0
+        self.cfg.interruption_sensitivity = self.int_sens_slider.value() / 100.0
+        self.cfg.end_of_speech_delay_ms = int(self.eot_spin.value())
+        self.cfg.echo_cancellation = self.chk_aec.isChecked()
+        self.cfg.noise_suppression = self.chk_ns.isChecked()
+        self.cfg.use_client_vad_control = self.chk_client_vad.isChecked()
+        self.cfg.sfx_enabled = self.chk_sfx.isChecked()
+        self.cfg.sfx_volume = self.sfx_vol_slider.value() / 100.0
+
         self.cfg.gemini_api_key = self.api_key_edit.text().strip()
         self.cfg.model = self.model_combo.currentText().strip() or SUPPORTED_LIVE_MODELS[0]
-        self.cfg.voice_name = self.voice_combo.currentText().strip() or DEFAULT_VOICE_NAME
-        self.cfg.thinking_level = self.thinking_combo.currentText().strip()
+        self.cfg.thinking_level = self.thinking_combo.currentText()
         self.cfg.screen_fps = float(self.fps_spin.value())
+        self.cfg.adaptive_screen_fps = self.chk_adaptive_fps.isChecked()
         self.cfg.proactive_video = self.chk_proactive.isChecked()
+
+        self.cfg.wake_word_enabled = self.chk_wake.isChecked()
+        self.cfg.wake_word_sensitivity = self.wake_sens_slider.value() / 100.0
+        self.cfg.global_shortcut = self.shortcut_edit.text().strip() or "<Control><Alt>space"
+        self.cfg.inactivity_timeout_sec = int(self.inactivity_spin.value())
+
+        self.cfg.temporary_mode = self.chk_temp_mode.isChecked()
+
+        self.cfg.screen_stream_on_start = self.chk_screen_start.isChecked()
         self.cfg.allow_desktop_control = self.chk_control.isChecked()
         self.cfg.require_confirm_consequential = self.chk_confirm.isChecked()
+
         self.cfg.save()
         self.accept()
 
 
 class FloatingSkyWindow(QtWidgets.QWidget):
-    """Floating Skydive-style desktop assistant pill + expandable workspace drawer."""
+    """SPIDEY Royal Liquid Glass multi-mode floating interface (Pill, PiP, Mini Orb, Expanded Drawer)."""
 
     connect_requested = QtCore.Signal()
     disconnect_requested = QtCore.Signal()
@@ -358,184 +606,404 @@ class FloatingSkyWindow(QtWidgets.QWidget):
     stop_requested = QtCore.Signal()
     text_submitted = QtCore.Signal(str)
     settings_updated = QtCore.Signal()
+    new_conversation_requested = QtCore.Signal()
+    session_selected = QtCore.Signal(int)
+    session_deleted = QtCore.Signal(int)
 
-    def __init__(self, cfg: SkyConfig, bridge: SkyUiBridge) -> None:
+    def __init__(
+        self,
+        cfg: SkyConfig,
+        bridge: SkyUiBridge,
+        memory: Optional[MemoryStore] = None,
+        run_cmd: str = "",
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self.bridge = bridge
+        self.memory = memory
+        self.run_cmd = run_cmd
+        self._palette: ThemePalette = resolve_palette(cfg.theme_mode)
         self._is_connected = False
         self._expanded = False
+        self._mode = cfg.interface_mode if cfg.interface_mode in ("pill", "pip", "orb") else "pill"
+        self._speech_active = False
 
-        self.setObjectName("SkyRoot")
-        self.setWindowTitle("Ubuntu-Sky")
+        self.setObjectName("SpideyRoot")
+        self.setWindowTitle("SPIDEY")
         self.setWindowFlags(
             QtCore.Qt.WindowType.FramelessWindowHint
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet(DARK_QSS)
 
         self._build_ui()
+        self.apply_palette(self._palette)
         self._wire_signals()
 
-        # Escape key acts as immediate Emergency Stop when window is focused
         esc = QtGui.QShortcut(QtGui.QKeySequence("Escape"), self)
         esc.activated.connect(self._on_stop_clicked)
 
-        self._apply_compact_size()
+        self.set_interface_mode(self._mode, save=False)
 
     def _build_ui(self) -> None:
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(8)
+        self._root = QtWidgets.QVBoxLayout(self)
+        self._root.setContentsMargins(6, 6, 6, 6)
+        self._root.setSpacing(8)
 
-        # --- Top Floating Pill ---
+        # ==============================================================
+        # MODE A: HORIZONTAL FLOATING PILL (Default)
+        # ==============================================================
         self.pill = QtWidgets.QFrame(self)
         self.pill.setObjectName("PillFrame")
         self.pill.setFixedHeight(60)
-        pill_layout = QtWidgets.QHBoxLayout(self.pill)
-        pill_layout.setContentsMargins(12, 8, 12, 8)
-        pill_layout.setSpacing(8)
+        pill_l = QtWidgets.QHBoxLayout(self.pill)
+        pill_l.setContentsMargins(12, 8, 12, 8)
+        pill_l.setSpacing(7)
 
-        self.orb = SkyOrbWidget(self.pill)
-        pill_layout.addWidget(self.orb)
+        self.orb = SpideyEnergyCore(38, self._palette, self.pill)
+        self.orb.setToolTip("SPIDEY Core · Click to wake or open")
+        self.orb.clicked.connect(self._on_core_clicked)
+        pill_l.addWidget(self.orb)
 
-        title_box = QtWidgets.QVBoxLayout()
-        title_box.setSpacing(1)
-        self.title_lbl = QtWidgets.QLabel("Ubuntu-Sky", self.pill)
+        tbox = QtWidgets.QVBoxLayout()
+        tbox.setSpacing(1)
+        self.title_lbl = QtWidgets.QLabel("SPIDEY", self.pill)
         self.title_lbl.setObjectName("TitleLabel")
-        self.status_lbl = QtWidgets.QLabel("Ready · Wayland Native", self.pill)
+        self.status_lbl = QtWidgets.QLabel("Dormant · Wayland", self.pill)
         self.status_lbl.setObjectName("StatusLabel")
-        self.status_lbl.setMinimumWidth(145)
-        self.status_lbl.setMaximumWidth(175)
-        title_box.addWidget(self.title_lbl)
-        title_box.addWidget(self.status_lbl)
-        pill_layout.addLayout(title_box)
+        self.status_lbl.setMinimumWidth(115)
+        self.status_lbl.setMaximumWidth(155)
+        tbox.addWidget(self.title_lbl)
+        tbox.addWidget(self.status_lbl)
+        pill_l.addLayout(tbox)
 
-        self.connect_btn = QtWidgets.QPushButton("Start Live", self.pill)
+        self.wave_bar = MiniWaveformBar(self._palette, self.pill)
+        self.wave_bar.setToolTip("Live voice-reactive audio meter")
+        pill_l.addWidget(self.wave_bar)
+
+        self.connect_btn = QtWidgets.QPushButton("Wake", self.pill)
         self.connect_btn.setObjectName("ConnectBtn")
-        self.connect_btn.setProperty("connected", "false")
+        self.connect_btn.setToolTip("Start or pause live Gemini voice & screen session")
         self.connect_btn.clicked.connect(self._on_connect_clicked)
-        pill_layout.addWidget(self.connect_btn)
+        pill_l.addWidget(self.connect_btn)
 
-        self.mic_btn = QtWidgets.QPushButton("Mic On", self.pill)
-        self.mic_btn.setProperty("class", "IconBtn")
+        self.mic_btn = QtWidgets.QPushButton("🎙", self.pill)
+        self.mic_btn.setProperty("class", "CircleBtn")
         self.mic_btn.setCheckable(True)
-        self.mic_btn.setChecked(True)
+        self.mic_btn.setChecked(self.cfg.mic_enabled_on_start)
+        self.mic_btn.setToolTip("Toggle microphone (also disables wake-word when muted)")
         self.mic_btn.toggled.connect(self._on_mic_toggled)
-        pill_layout.addWidget(self.mic_btn)
+        pill_l.addWidget(self.mic_btn)
 
-        self.screen_btn = QtWidgets.QPushButton("Screen", self.pill)
-        self.screen_btn.setProperty("class", "IconBtn")
+        self.screen_btn = QtWidgets.QPushButton("🖥", self.pill)
+        self.screen_btn.setProperty("class", "CircleBtn")
         self.screen_btn.setCheckable(True)
-        self.screen_btn.setChecked(True)
+        self.screen_btn.setChecked(self.cfg.screen_stream_on_start)
+        self.screen_btn.setToolTip("Toggle PipeWire screen sharing")
         self.screen_btn.toggled.connect(self._on_screen_toggled)
-        pill_layout.addWidget(self.screen_btn)
+        pill_l.addWidget(self.screen_btn)
 
-        self.ctrl_btn = QtWidgets.QPushButton("Control", self.pill)
-        self.ctrl_btn.setProperty("class", "IconBtn")
+        self.ctrl_btn = QtWidgets.QPushButton("🖱", self.pill)
+        self.ctrl_btn.setProperty("class", "CircleBtn")
         self.ctrl_btn.setCheckable(True)
         self.ctrl_btn.setChecked(self.cfg.allow_desktop_control)
+        self.ctrl_btn.setToolTip("Toggle autonomous desktop mouse & keyboard control")
         self.ctrl_btn.toggled.connect(self._on_ctrl_toggled)
-        pill_layout.addWidget(self.ctrl_btn)
+        pill_l.addWidget(self.ctrl_btn)
 
         self.stop_btn = QtWidgets.QPushButton("STOP", self.pill)
         self.stop_btn.setObjectName("StopBtn")
-        self.stop_btn.setToolTip("Emergency Stop (Esc): halt mouse/keyboard and flush voice")
+        self.stop_btn.setToolTip("Emergency Stop (Esc): immediately halt actions and flush audio")
         self.stop_btn.clicked.connect(self._on_stop_clicked)
-        pill_layout.addWidget(self.stop_btn)
+        pill_l.addWidget(self.stop_btn)
+
+        self.pip_mode_btn = QtWidgets.QPushButton("▣", self.pill)
+        self.pip_mode_btn.setProperty("class", "CircleBtn")
+        self.pip_mode_btn.setToolTip("Switch to Picture-in-Picture mode")
+        self.pip_mode_btn.clicked.connect(lambda: self.set_interface_mode("pip"))
+        pill_l.addWidget(self.pip_mode_btn)
+
+        self.orb_mode_btn = QtWidgets.QPushButton("◯", self.pill)
+        self.orb_mode_btn.setProperty("class", "CircleBtn")
+        self.orb_mode_btn.setToolTip("Minimize to floating orb")
+        self.orb_mode_btn.clicked.connect(lambda: self.set_interface_mode("orb"))
+        pill_l.addWidget(self.orb_mode_btn)
 
         self.expand_btn = QtWidgets.QPushButton("▾", self.pill)
         self.expand_btn.setProperty("class", "CircleBtn")
-        self.expand_btn.setToolTip("Toggle live transcript & preview drawer")
+        self.expand_btn.setToolTip("Expand conversation, history & memory drawer")
         self.expand_btn.clicked.connect(self._toggle_drawer)
-        pill_layout.addWidget(self.expand_btn)
+        pill_l.addWidget(self.expand_btn)
 
         self.settings_btn = QtWidgets.QPushButton("⚙", self.pill)
         self.settings_btn.setProperty("class", "CircleBtn")
-        self.settings_btn.setToolTip("Settings & API Key")
+        self.settings_btn.setToolTip("SPIDEY Settings")
         self.settings_btn.clicked.connect(self._open_settings)
-        pill_layout.addWidget(self.settings_btn)
+        pill_l.addWidget(self.settings_btn)
 
         self.quit_btn = QtWidgets.QPushButton("✕", self.pill)
         self.quit_btn.setProperty("class", "CircleBtn")
-        self.quit_btn.setToolTip("Quit Ubuntu-Sky")
+        self.quit_btn.setToolTip("Quit SPIDEY")
         self.quit_btn.clicked.connect(self.close)
-        pill_layout.addWidget(self.quit_btn)
+        pill_l.addWidget(self.quit_btn)
 
-        root.addWidget(self.pill)
+        self._root.addWidget(self.pill)
 
-        # --- Expandable Drawer ---
+        # ==============================================================
+        # MODE B: PICTURE-IN-PICTURE (~200x200)
+        # ==============================================================
+        self.pip_frame = QtWidgets.QFrame(self)
+        self.pip_frame.setObjectName("PipFrame")
+        self.pip_frame.setVisible(False)
+        pip_l = QtWidgets.QVBoxLayout(self.pip_frame)
+        pip_l.setContentsMargins(10, 8, 10, 10)
+        pip_l.setSpacing(4)
+
+        pip_top = QtWidgets.QHBoxLayout()
+        self.pip_indicators = QtWidgets.QLabel("🎙 · 🖥", self.pip_frame)
+        self.pip_indicators.setObjectName("MutedLabel")
+        self.pip_min_btn = QtWidgets.QPushButton("◯", self.pip_frame)
+        self.pip_min_btn.setProperty("class", "MiniBtn")
+        self.pip_min_btn.setToolTip("Minimize to Orb")
+        self.pip_min_btn.clicked.connect(lambda: self.set_interface_mode("orb"))
+        self.pip_exp_btn = QtWidgets.QPushButton("⤢", self.pip_frame)
+        self.pip_exp_btn.setProperty("class", "MiniBtn")
+        self.pip_exp_btn.setToolTip("Expand to Pill")
+        self.pip_exp_btn.clicked.connect(lambda: self.set_interface_mode("pill"))
+        pip_top.addWidget(self.pip_indicators)
+        pip_top.addStretch(1)
+        pip_top.addWidget(self.pip_min_btn)
+        pip_top.addWidget(self.pip_exp_btn)
+        pip_l.addLayout(pip_top)
+
+        self.pip_core = SpideyEnergyCore(92, self._palette, self.pip_frame)
+        self.pip_core.clicked.connect(self._on_core_clicked)
+        pip_l.addWidget(self.pip_core, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
+
+        self.pip_status_lbl = QtWidgets.QLabel("SPIDEY · Dormant", self.pip_frame)
+        self.pip_status_lbl.setObjectName("StatusLabel")
+        self.pip_status_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        pip_l.addWidget(self.pip_status_lbl)
+
+        pip_bot = QtWidgets.QHBoxLayout()
+        self.pip_mic_btn = QtWidgets.QPushButton("🎙", self.pip_frame)
+        self.pip_mic_btn.setProperty("class", "MiniBtn")
+        self.pip_mic_btn.setCheckable(True)
+        self.pip_mic_btn.setChecked(self.cfg.mic_enabled_on_start)
+        self.pip_mic_btn.toggled.connect(self.mic_btn.setChecked)
+        self.pip_stop_btn = QtWidgets.QPushButton("STOP", self.pip_frame)
+        self.pip_stop_btn.setObjectName("MiniStopBtn")
+        self.pip_stop_btn.clicked.connect(self._on_stop_clicked)
+        pip_bot.addWidget(self.pip_mic_btn)
+        pip_bot.addStretch(1)
+        pip_bot.addWidget(self.pip_stop_btn)
+        pip_l.addLayout(pip_bot)
+
+        self._root.addWidget(self.pip_frame)
+
+        # ==============================================================
+        # MODE C: MINI FLOATING ORB (~72x72)
+        # ==============================================================
+        self.orb_frame = QtWidgets.QFrame(self)
+        self.orb_frame.setObjectName("OrbFrame")
+        self.orb_frame.setFixedSize(72, 72)
+        self.orb_frame.setVisible(False)
+        orb_l = QtWidgets.QVBoxLayout(self.orb_frame)
+        orb_l.setContentsMargins(6, 6, 6, 6)
+        orb_l.setSpacing(0)
+
+        self.mini_core = SpideyEnergyCore(56, self._palette, self.orb_frame)
+        self.mini_core.setToolTip("SPIDEY Mini Orb · Click to expand, right-click for quick actions")
+        self.mini_core.clicked.connect(lambda: self.set_interface_mode("pill"))
+        orb_l.addWidget(self.mini_core, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.orb_frame.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.orb_frame.customContextMenuRequested.connect(self._show_orb_menu)
+
+        self._root.addWidget(self.orb_frame)
+
+        # ==============================================================
+        # EXPANDED CONVERSATION, HISTORY & MEMORY DRAWER
+        # ==============================================================
         self.drawer = QtWidgets.QFrame(self)
         self.drawer.setObjectName("DrawerFrame")
         self.drawer.setVisible(False)
-        drawer_layout = QtWidgets.QVBoxLayout(self.drawer)
-        drawer_layout.setContentsMargins(12, 12, 12, 12)
-        drawer_layout.setSpacing(8)
+        d_lay = QtWidgets.QVBoxLayout(self.drawer)
+        d_lay.setContentsMargins(12, 10, 12, 12)
+        d_lay.setSpacing(8)
 
+        d_top = QtWidgets.QHBoxLayout()
+        self.new_chat_btn = QtWidgets.QPushButton("+ New Chat", self.drawer)
+        self.new_chat_btn.setProperty("class", "GlassBtn")
+        self.new_chat_btn.clicked.connect(self.new_conversation_requested.emit)
+        self.temp_btn = QtWidgets.QPushButton("Temporary", self.drawer)
+        self.temp_btn.setProperty("class", "GlassBtn")
+        self.temp_btn.setCheckable(True)
+        self.temp_btn.setChecked(self.cfg.temporary_mode)
+        self.temp_btn.toggled.connect(self._on_temp_toggled)
+        self.action_log_toggle = QtWidgets.QCheckBox("Show Action Log", self.drawer)
+        self.action_log_toggle.setChecked(True)
+        d_top.addWidget(self.new_chat_btn)
+        d_top.addWidget(self.temp_btn)
+        d_top.addStretch(1)
+        d_top.addWidget(self.action_log_toggle)
+        d_lay.addLayout(d_top)
+
+        self.drawer_tabs = QtWidgets.QTabWidget(self.drawer)
+
+        # Tab 1: Live Conversation
+        conv_tab = QtWidgets.QWidget()
+        conv_lay = QtWidgets.QVBoxLayout(conv_tab)
         mid_row = QtWidgets.QHBoxLayout()
-        mid_row.setSpacing(10)
-
-        self.feed = QtWidgets.QTextEdit(self.drawer)
+        self.feed = QtWidgets.QTextEdit(conv_tab)
         self.feed.setObjectName("FeedView")
         self.feed.setReadOnly(True)
-        self.feed.setMinimumHeight(180)
+        self.feed.setMinimumHeight(185)
         mid_row.addWidget(self.feed, stretch=3)
 
         right_col = QtWidgets.QVBoxLayout()
-        right_col.setSpacing(6)
-        self.preview_lbl = QtWidgets.QLabel("Screen Preview\n(Disconnected)", self.drawer)
+        self.preview_lbl = QtWidgets.QLabel("Screen Preview\n(Dormant)", conv_tab)
         self.preview_lbl.setObjectName("PreviewThumb")
         self.preview_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.preview_lbl.setFixedSize(200, 125)
-        right_col.addWidget(self.preview_lbl)
-
-        self.action_lbl = QtWidgets.QLabel("No desktop actions yet.", self.drawer)
+        self.action_lbl = QtWidgets.QLabel("No desktop actions yet.", conv_tab)
         self.action_lbl.setWordWrap(True)
-        self.action_lbl.setStyleSheet("color: #CBD5E1; font-size: 11px;")
+        self.action_lbl.setObjectName("MutedLabel")
         self.action_lbl.setFixedWidth(200)
+        right_col.addWidget(self.preview_lbl)
         right_col.addWidget(self.action_lbl)
         right_col.addStretch(1)
         mid_row.addLayout(right_col)
-
-        drawer_layout.addLayout(mid_row)
+        conv_lay.addLayout(mid_row)
 
         prompt_row = QtWidgets.QHBoxLayout()
-        self.prompt_input = QtWidgets.QLineEdit(self.drawer)
+        self.prompt_input = QtWidgets.QLineEdit(conv_tab)
         self.prompt_input.setObjectName("PromptInput")
-        self.prompt_input.setPlaceholderText("Ask Ubuntu-Sky or type a desktop instruction...")
+        self.prompt_input.setPlaceholderText("Ask SPIDEY anything or give a desktop task...")
         self.prompt_input.returnPressed.connect(self._on_send_text)
-        prompt_row.addWidget(self.prompt_input, stretch=1)
-
-        self.send_btn = QtWidgets.QPushButton("Send", self.drawer)
-        self.send_btn.setProperty("class", "IconBtn")
+        self.send_btn = QtWidgets.QPushButton("Send", conv_tab)
+        self.send_btn.setProperty("class", "GlassBtn")
         self.send_btn.clicked.connect(self._on_send_text)
+        prompt_row.addWidget(self.prompt_input, stretch=1)
         prompt_row.addWidget(self.send_btn)
-        drawer_layout.addLayout(prompt_row)
+        conv_lay.addLayout(prompt_row)
+        self.drawer_tabs.addTab(conv_tab, "Conversation")
 
-        root.addWidget(self.drawer)
+        # Tab 2: History & Search
+        hist_tab = QtWidgets.QWidget()
+        hist_lay = QtWidgets.QVBoxLayout(hist_tab)
+        search_row = QtWidgets.QHBoxLayout()
+        self.history_search = QtWidgets.QLineEdit(hist_tab)
+        self.history_search.setObjectName("SearchInput")
+        self.history_search.setPlaceholderText("Search previous conversations & memories (FTS5)...")
+        self.history_search.textChanged.connect(self._refresh_history_list)
+        self.del_hist_btn = QtWidgets.QPushButton("Forget Selected", hist_tab)
+        self.del_hist_btn.setProperty("class", "GlassBtn")
+        self.del_hist_btn.clicked.connect(self._on_delete_selected_session)
+        search_row.addWidget(self.history_search, stretch=1)
+        search_row.addWidget(self.del_hist_btn)
+        hist_lay.addLayout(search_row)
+
+        self.history_list = QtWidgets.QListWidget(hist_tab)
+        self.history_list.setObjectName("HistoryList")
+        self.history_list.itemDoubleClicked.connect(self._on_history_item_activated)
+        hist_lay.addWidget(self.history_list, stretch=1)
+        self.drawer_tabs.addTab(hist_tab, "History && Memory")
+
+        d_lay.addWidget(self.drawer_tabs)
+        self._root.addWidget(self.drawer)
 
     def _wire_signals(self) -> None:
         self.bridge.status_changed.connect(self._on_status_changed)
         self.bridge.transcript_received.connect(self._on_transcript)
         self.bridge.action_logged.connect(self._on_action_logged)
-        self.bridge.mic_level_changed.connect(self.orb.set_mic_level)
-        self.bridge.spk_level_changed.connect(self.orb.set_spk_level)
+        self.bridge.mic_level_changed.connect(self._on_mic_level)
+        self.bridge.spk_level_changed.connect(self._on_spk_level)
+        self.bridge.speech_state_changed.connect(self._on_speech_state)
         self.bridge.error_received.connect(self._on_error)
         self.bridge.preview_updated.connect(self._on_preview_updated)
         self.bridge.confirm_requested.connect(self._on_confirm_requested)
+        self.bridge.history_dirty.connect(self._refresh_history_list)
 
-    def _apply_compact_size(self) -> None:
-        if self._expanded:
-            self.setFixedSize(780, 340)
+    def apply_palette(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self.setStyleSheet(build_theme_qss(palette))
+        self.orb.set_palette(palette)
+        self.pip_core.set_palette(palette)
+        self.mini_core.set_palette(palette)
+        self.wave_bar.set_palette(palette)
+
+    def apply_motion_prefs(self) -> None:
+        for core in (self.orb, self.pip_core, self.mini_core):
+            core.set_motion_prefs(self.cfg.animation_intensity, self.cfg.reduced_motion)
+
+    def set_interface_mode(self, mode: str, *, save: bool = True) -> None:
+        norm = mode.strip().lower()
+        if norm not in ("pill", "pip", "orb"):
+            norm = "pill"
+        self._mode = norm
+        if save:
+            self.cfg.interface_mode = norm
+            self.cfg.save()
+
+        self.pill.setVisible(norm == "pill")
+        self.pip_frame.setVisible(norm == "pip")
+        self.orb_frame.setVisible(norm == "orb")
+
+        if norm != "pill":
+            self._expanded = False
+            self.drawer.setVisible(False)
+            self.expand_btn.setText("▾")
+
+        self._apply_window_size()
+
+    def _apply_window_size(self) -> None:
+        if self._mode == "orb":
+            w, h = 84, 84
+        elif self._mode == "pip":
+            s = max(160, min(340, int(self.cfg.pip_size)))
+            self.pip_frame.setFixedSize(s, s)
+            w, h = s + 12, s + 12
         else:
-            self.setFixedSize(780, 74)
+            w, h = (760, 395) if self._expanded else (760, 74)
+        self.setFixedSize(w, h)
+        self.resize(w, h)
+
+    def open_history_drawer(self) -> None:
+        if self._mode != "pill":
+            self.set_interface_mode("pill")
+        if not self._expanded:
+            self._toggle_drawer()
+        self.drawer_tabs.setCurrentIndex(1)
+        self._refresh_history_list()
+
+    def open_settings_dialog(self) -> None:
+        self._open_settings()
 
     def _toggle_drawer(self) -> None:
+        if self._mode != "pill":
+            self.set_interface_mode("pill")
         self._expanded = not self._expanded
         self.drawer.setVisible(self._expanded)
         self.expand_btn.setText("▴" if self._expanded else "▾")
-        self._apply_compact_size()
+        if self._expanded:
+            self._refresh_history_list()
+        self._apply_window_size()
+
+    def _on_core_clicked(self) -> None:
+        if not self._is_connected:
+            self.connect_requested.emit()
+        elif self._mode == "orb":
+            self.set_interface_mode("pill")
+
+    def _show_orb_menu(self, pos: QtCore.QPoint) -> None:
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Expand to Pill", lambda: self.set_interface_mode("pill"))
+        menu.addAction("Picture-in-Picture", lambda: self.set_interface_mode("pip"))
+        menu.addAction("Emergency STOP", self._on_stop_clicked)
+        menu.addSeparator()
+        menu.addAction("Settings", self._open_settings)
+        menu.addAction("Quit SPIDEY", self.close)
+        menu.exec(self.orb_frame.mapToGlobal(pos))
 
     def _on_connect_clicked(self) -> None:
         if self._is_connected:
@@ -544,17 +1012,32 @@ class FloatingSkyWindow(QtWidgets.QWidget):
             self.connect_requested.emit()
 
     def _on_mic_toggled(self, checked: bool) -> None:
-        self.mic_btn.setText("Mic On" if checked else "Muted")
+        self.mic_btn.setText("🎙" if checked else "🔇")
+        if self.pip_mic_btn.isChecked() != checked:
+            self.pip_mic_btn.blockSignals(True)
+            self.pip_mic_btn.setChecked(checked)
+            self.pip_mic_btn.blockSignals(False)
+        self._update_compact_indicators()
         self.mic_toggled.emit(checked)
 
     def _on_screen_toggled(self, checked: bool) -> None:
-        self.screen_btn.setText("Screen" if checked else "Paused")
+        self._update_compact_indicators()
         self.screen_toggled.emit(checked)
 
     def _on_ctrl_toggled(self, checked: bool) -> None:
         self.cfg.allow_desktop_control = checked
         self.cfg.save()
         self.control_toggled.emit(checked)
+
+    def _on_temp_toggled(self, checked: bool) -> None:
+        self.cfg.temporary_mode = checked
+        self.cfg.save()
+        self.append_feed("system", "Temporary conversation mode ON (not saved)." if checked else "Persistent memory ON.")
+
+    def _update_compact_indicators(self) -> None:
+        mic_txt = "🎙" if self.mic_btn.isChecked() else "🔇"
+        scr_txt = "🖥" if self.screen_btn.isChecked() else "⏸"
+        self.pip_indicators.setText(f"{mic_txt} · {scr_txt}")
 
     def _on_stop_clicked(self) -> None:
         self.stop_requested.emit()
@@ -569,20 +1052,49 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         self.text_submitted.emit(txt)
 
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self.cfg, self)
+        dlg = SettingsDialog(self.cfg, self.memory, self.bridge, self._palette, self.run_cmd, self)
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             self.ctrl_btn.setChecked(self.cfg.allow_desktop_control)
+            self.temp_btn.setChecked(self.cfg.temporary_mode)
+            self.apply_palette(resolve_palette(self.cfg.theme_mode))
+            self.apply_motion_prefs()
+            self._apply_window_size()
             self.settings_updated.emit()
+
+    def _refresh_history_list(self) -> None:
+        self.history_list.clear()
+        if self.memory is None:
+            return
+        q = self.history_search.text().strip() if hasattr(self, "history_search") else ""
+        sessions = self.memory.search_sessions(q) if q else self.memory.list_sessions()
+        for s in sessions:
+            item = QtWidgets.QListWidgetItem(s.title)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, s.id)
+            self.history_list.addItem(item)
+
+    def _on_history_item_activated(self, item: QtWidgets.QListWidgetItem) -> None:
+        sid = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if sid is not None:
+            self.session_selected.emit(int(sid))
+            self.drawer_tabs.setCurrentIndex(0)
+
+    def _on_delete_selected_session(self) -> None:
+        item = self.history_list.currentItem()
+        if not item:
+            return
+        sid = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if sid is not None:
+            self.session_deleted.emit(int(sid))
+            self._refresh_history_list()
 
     @QtCore.Slot(str, str)
     def _on_status_changed(self, state: str, message: str) -> None:
-        self.orb.set_state(state)
+        for core in (self.orb, self.pip_core, self.mini_core):
+            core.set_state(state)
         self.status_lbl.setText(message)
-        self._is_connected = state in ("live", "connecting", "reconnecting", "paused")
-        self.connect_btn.setText("Stop Live" if self._is_connected else "Start Live")
-        self.connect_btn.setProperty("connected", "true" if self._is_connected else "false")
-        self.connect_btn.style().unpolish(self.connect_btn)
-        self.connect_btn.style().polish(self.connect_btn)
+        self.pip_status_lbl.setText(f"SPIDEY · {state.title()}")
+        self._is_connected = state not in ("dormant", "disconnected", "error")
+        self.connect_btn.setText("Sleep" if self._is_connected else "Wake")
 
     @QtCore.Slot(str, str)
     def _on_transcript(self, role: str, text: str) -> None:
@@ -591,7 +1103,27 @@ class FloatingSkyWindow(QtWidgets.QWidget):
     @QtCore.Slot(str, str)
     def _on_action_logged(self, kind: str, summary: str) -> None:
         self.action_lbl.setText(f"[{kind}] {summary}")
-        self.append_feed("action", summary)
+        if self.action_log_toggle.isChecked():
+            self.append_feed("action", summary)
+
+    @QtCore.Slot(float)
+    def _on_mic_level(self, lvl: float) -> None:
+        for core in (self.orb, self.pip_core, self.mini_core):
+            core.set_mic_level(lvl)
+        self.wave_bar.push_level(lvl, speech_validated=self._speech_active)
+
+    @QtCore.Slot(float)
+    def _on_spk_level(self, lvl: float) -> None:
+        for core in (self.orb, self.pip_core, self.mini_core):
+            core.set_spk_level(lvl)
+        if lvl > 0.03:
+            self.wave_bar.push_level(lvl, speech_validated=True)
+
+    @QtCore.Slot(bool)
+    def _on_speech_state(self, active: bool) -> None:
+        self._speech_active = active
+        for core in (self.orb, self.pip_core, self.mini_core):
+            core.set_speech_validated(active)
 
     @QtCore.Slot(str)
     def _on_error(self, message: str) -> None:
@@ -617,6 +1149,7 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         done_event: threading.Event,
     ) -> None:
         box = QtWidgets.QMessageBox(self)
+        box.setStyleSheet(build_theme_qss(self._palette))
         box.setWindowTitle(title)
         box.setText(detail)
         box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
@@ -628,14 +1161,16 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         done_event.set()
 
     def append_feed(self, role: str, text: str) -> None:
+        pal = self._palette
         colors = {
-            "user": ("#38BDF8", "You"),
-            "sky": ("#34D399", "Sky"),
-            "action": ("#FBBF24", "Action"),
-            "error": ("#F87171", "Error"),
-            "system": ("#94A3B8", "System"),
+            "user": (pal.accent, "You"),
+            "spidey": (pal.text_primary, "SPIDEY"),
+            "sky": (pal.text_primary, "SPIDEY"),
+            "action": (pal.amber, "Action"),
+            "error": (pal.crimson, "Error"),
+            "system": (pal.text_muted, "System"),
         }
-        color, label = colors.get(role, ("#E2E8F0", role.title()))
+        color, label = colors.get(role, (pal.text_primary, role.title()))
         escaped = (
             text.replace("&", "&amp;")
             .replace("<", "&lt;")
@@ -645,7 +1180,6 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         self.feed.append(f'<span style="color:{color};font-weight:700;">{label}:</span> {escaped}')
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        # Native Wayland compositor drag via startSystemMove
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             wh = self.windowHandle()
             if wh is not None and wh.startSystemMove():
