@@ -33,7 +33,7 @@ def _percentile(vals: List[float], pct: float) -> float:
     return s[idx]
 
 
-def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
+def _run_inner_suite(td: str, only: Optional[str] = None, skip_g02: bool = False) -> None:
     sys.path.insert(0, str(REPO_ROOT))
     from ubuntu_sky.desktop_bridge import DesktopBridgeServer
     from ubuntu_sky.desktop_state import DesktopSnapshot, DesktopStateCache
@@ -97,6 +97,7 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
         p = subprocess.Popen(
             [
                 "google-chrome",
+                f"--user-data-dir={chrome_cfg_dir}",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--ozone-platform=wayland",
@@ -109,19 +110,14 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
         procs.append(p)
         return p
 
-    def spawn_calc() -> subprocess.Popen[Any]:
-        p = subprocess.Popen(["gnome-calculator"], env=env_wl, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        procs.append(p)
-        return p
-
-    def spawn_g02_focus_fixture() -> subprocess.Popen[Any]:
+    def spawn_focus_fixture(title: str) -> subprocess.Popen[Any]:
         fixture_env = env_wl.copy()
         fixture_env["QT_QPA_PLATFORM"] = "wayland"
         fixture_code = (
             "from PySide6.QtWidgets import QApplication, QWidget\n"
             "app = QApplication([])\n"
             "window = QWidget()\n"
-            "window.setWindowTitle('Spidey G02 Focus Fixture')\n"
+            f"window.setWindowTitle({title!r})\n"
             "window.resize(320, 200)\n"
             "window.show()\n"
             "app.exec()\n"
@@ -135,11 +131,6 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
         procs.append(p)
         return p
 
-    def spawn_editor() -> subprocess.Popen[Any]:
-        p = subprocess.Popen(["gnome-text-editor", "--new-window"], env=env_wl, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        procs.append(p)
-        return p
-
     def wait_until(pred, timeout_s: float = 12.0, step_s: float = 0.15):
         end = time.monotonic() + timeout_s
         while time.monotonic() < end:
@@ -148,6 +139,22 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
                 return val
             time.sleep(step_s)
         return None
+
+    def ensure_workspace_count(minimum: int) -> DesktopSnapshot:
+        snap = bridge.refresh_snapshot()
+        for _ in range(minimum):
+            if snap and len(snap.workspaces) >= minimum:
+                return snap
+            result = bridge.request_desktop("create_workspace", timeout_sec=2.5)
+            assert result.get("status") in ("verified", "already_active"), f"Workspace setup failed: {result}"
+            snap = wait_until(
+                lambda: current if (current := bridge.refresh_snapshot()) and len(current.workspaces) >= minimum else None,
+                timeout_s=3.0,
+            )
+            if snap is None:
+                snap = bridge.refresh_snapshot()
+        assert snap is not None and len(snap.workspaces) >= minimum, f"Could not create {minimum} workspaces."
+        return snap
 
     def route_cmd(text: str):
         tid = coord.begin_user_turn()
@@ -195,43 +202,37 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
         dismiss_startup_overview()
 
         if only == "G02":
-            spawn_g02_focus_fixture()
-            assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any(w.title == "Spidey G02 Focus Fixture" for w in s.windows), timeout_s=12.0)
-            focus_window_matches = lambda w: w.title == "Spidey G02 Focus Fixture"
+            focus_title = "Spidey G02 Focus Fixture"
+            spawn_focus_fixture(focus_title)
+            assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any(w.title == focus_title for w in s.windows), timeout_s=12.0)
+            focus_window_matches = lambda w: w.title == focus_title
         else:
-            spawn_editor()
-            assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any("texteditor" in (w.app_id or "").lower() or "gedit" in (w.app_id or "").lower() for w in s.windows), timeout_s=12.0)
-            spawn_calc()
-            focus_window_matches = lambda w: "calc" in (w.app_id or "").lower()
+            calc_title = "Spidey Calculator Focus Fixture"
+            editor_title = "Spidey Workspace Anchor Fixture"
+            spawn_focus_fixture(calc_title)
+            spawn_focus_fixture(editor_title)
+            focus_window_matches = lambda w: w.title == calc_title
+            assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any(w.title == editor_title for w in s.windows), timeout_s=12.0)
         assert wait_until(lambda: (s := bridge.refresh_snapshot()) and any(focus_window_matches(w) for w in s.windows), timeout_s=12.0)
 
         # Wait for the test windows to finish initial mapping and startup overview dismissal.
         snap = bridge.refresh_snapshot()
         assert snap is not None
         chrome_w = next(w for w in snap.windows if "chrome" in (w.app_id or "").lower())
-        ed_w = next((w for w in snap.windows if "texteditor" in (w.app_id or "").lower() or "gedit" in (w.app_id or "").lower()), None)
+        ed_w = next((w for w in snap.windows if w.title == editor_title), None) if only != "G02" else None
         calc_w = next(w for w in snap.windows if focus_window_matches(w))
 
         if only == "G02":
-            for _ in range(3):
-                if len(snap.workspaces) >= 3:
-                    break
-                created = bridge.request_desktop("create_workspace", timeout_sec=2.5)
-                assert created.get("status") == "verified", f"G02 workspace setup failed: {created}"
-                snap = wait_until(
-                    lambda: s if (s := bridge.refresh_snapshot()) and len(s.workspaces) >= 3 else None,
-                    timeout_s=3.0,
-                )
-                if snap is None:
-                    snap = bridge.refresh_snapshot()
-            assert snap is not None and len(snap.workspaces) >= 3, "G02 setup could not create the required third workspace."
+            snap = ensure_workspace_count(3)
             r_m3 = bridge.request_desktop("move_window", {"handle": calc_w.id, "number": 3, "follow": True}, timeout_sec=2.5)
             assert r_m3.get("status") == "verified", f"G02 calculator setup failed: {r_m3}"
         else:
             assert ed_w is not None
             r_m2 = bridge.request_desktop("move_window", {"handle": ed_w.id, "number": 2, "follow": True}, timeout_sec=2.5)
+            assert r_m2.get("status") == "verified", f"Setup move to workspace 2 failed: {r_m2}"
+            snap = ensure_workspace_count(3)
             r_m3 = bridge.request_desktop("move_window", {"handle": calc_w.id, "number": 3, "follow": True}, timeout_sec=2.5)
-            assert r_m2.get("status") == "verified" and r_m3.get("status") == "verified", f"Setup moves failed: {r_m2}, {r_m3}"
+            assert r_m3.get("status") == "verified", f"Setup move to workspace 3 failed: {r_m3}"
         # Ensure Calculator on ws 3 is cleanly focused and initial startup animation settled
         for _ in range(3):
             r_pre = bridge.request_desktop("activate_window", {"handle": calc_w.id, "deadlineMs": 2000}, timeout_sec=2.5)
@@ -302,25 +303,26 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
         # G02: Multi-Chrome, workspace override, previous-Chrome, already_active,
         #      minimized/maximized & modal blocking
         # ==================================================================
-        # Open 2 more Chrome windows cleanly via open_new_window and distribute to ws 2 & ws 3
-        r_new2 = router.open_new_window("chrome", workspace_number=2)
-        assert r_new2.get("status") == "verified", f"G02 chrome win2 failed: {r_new2}"
-        ch2 = r_new2["handle"]
-        bridge.request_desktop("move_window", {"handle": ch2, "number": 2, "follow": False}, timeout_sec=2.0)
-
-        r_new3 = router.open_new_window("chrome", workspace_number=3)
-        assert r_new3.get("status") == "verified", f"G02 chrome win3 failed: {r_new3}"
-        ch3 = r_new3["handle"]
-        bridge.request_desktop("move_window", {"handle": ch3, "number": 3, "follow": False}, timeout_sec=2.0)
-        time.sleep(0.5)  # Allow newly created Chrome window surface/focus events to settle before establishing MRU order
-
-        # Focus ws 1 Chrome then ws 2 Chrome then Calc (so ws 2 Chrome is MRU Chrome, ws 1 Chrome is previous)
-        bridge.request_desktop("activate_window", {"handle": chrome_handle_0}, timeout_sec=2.0)
-        bridge.request_desktop("activate_window", {"handle": ch2}, timeout_sec=2.0)
-        bridge.request_desktop("activate_window", {"handle": calc_w.id}, timeout_sec=2.0)
-
         g02_cases = {"mru": 0, "ws_override": 0, "prev_within_chrome": 0, "already_active": 0, "modal_blocked": 0, "minimized": 0}
-        for g2_i in range(10):
+        if not skip_g02:
+            # Open 2 more Chrome windows cleanly via open_new_window and distribute to ws 2 & ws 3
+            r_new2 = router.open_new_window("chrome", workspace_number=2)
+            assert r_new2.get("status") == "verified", f"G02 chrome win2 failed: {r_new2}"
+            ch2 = r_new2["handle"]
+            bridge.request_desktop("move_window", {"handle": ch2, "number": 2, "follow": False}, timeout_sec=2.0)
+
+            r_new3 = router.open_new_window("chrome", workspace_number=3)
+            assert r_new3.get("status") == "verified", f"G02 chrome win3 failed: {r_new3}"
+            ch3 = r_new3["handle"]
+            bridge.request_desktop("move_window", {"handle": ch3, "number": 3, "follow": False}, timeout_sec=2.0)
+            time.sleep(0.5)  # Wait for the new window surfaces before measuring recency.
+
+            # Focus ws 1 Chrome then ws 2 Chrome then the fixture to establish MRU order.
+            bridge.request_desktop("activate_window", {"handle": chrome_handle_0}, timeout_sec=2.0)
+            bridge.request_desktop("activate_window", {"handle": ch2}, timeout_sec=2.0)
+            bridge.request_desktop("activate_window", {"handle": calc_w.id}, timeout_sec=2.0)
+
+        for g2_i in range(10 if not skip_g02 else 0):
             # Case A: generic "switch to Chrome" picks MRU ch2
             bridge.request_desktop("activate_window", {"handle": calc_w.id}, timeout_sec=2.0)
             o, _, _ = route_cmd("switch to Chrome")
@@ -356,70 +358,77 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
                 print("G02_TRACE:\n  " + "\n  ".join(g2_trace[-20:]), flush=True)
 
         # Case E: minimized/maximized GTK window restore via Wayland client set_minimized + maximize + modal dialog
-        gtk_helper = os.path.join(td, "gtk_modal.py")
-        Path(gtk_helper).write_text(
-            "import gi\n"
-            "gi.require_version('Gtk', '3.0')\n"
-            "from gi.repository import Gtk, GLib\n"
-            "win = Gtk.Window(title='SpideyModalHost')\n"
-            "win.set_default_size(320, 200)\n"
-            "win.show_all()\n"
-            "def stage1():\n"
-            "    win.iconify()\n"
-            "    return False\n"
-            "def stage2():\n"
-            "    win.maximize()\n"
-            "    dlg = Gtk.MessageDialog(transient_for=win, modal=True, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.NONE, text='Modal')\n"
-            "    dlg.show_all()\n"
-            "    return False\n"
-            "GLib.timeout_add(700, stage1)\n"
-            "GLib.timeout_add(2500, stage2)\n"
-            "Gtk.main()\n",
-            encoding="utf-8",
-        )
-        gtk_p = subprocess.Popen(["/usr/bin/python3", gtk_helper], env=env_wl, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        procs.append(gtk_p)
-        time.sleep(1.3)
-        snap_m = bridge.refresh_snapshot()
-        host_w = next((w for w in (snap_m.windows if snap_m else []) if "spideymodalhost" in (w.title or "").lower()), None)
-        minimized_observed = bool(host_w and host_w.minimized)
-        if host_w and host_w.minimized:
-            r_unmin = bridge.request_desktop("activate_window", {"handle": host_w.id}, timeout_sec=2.0)
-            snap_m2 = bridge.refresh_snapshot()
-            h2 = next((w for w in (snap_m2.windows if snap_m2 else []) if w.id == host_w.id), None)
-            if r_unmin.get("status") in ("verified", "already_active") and h2 and not h2.minimized:
-                g02_cases["minimized"] = 1
-        elif host_w:
-            r_unmin = bridge.request_desktop("activate_window", {"handle": host_w.id}, timeout_sec=2.0)
-            if r_unmin.get("status") in ("verified", "already_active"):
-                g02_cases["minimized"] = 1
+        if not skip_g02:
+            gtk_helper = os.path.join(td, "gtk_modal.py")
+            Path(gtk_helper).write_text(
+                "import gi\n"
+                "gi.require_version('Gtk', '3.0')\n"
+                "from gi.repository import Gtk, GLib\n"
+                "win = Gtk.Window(title='SpideyModalHost')\n"
+                "win.set_default_size(320, 200)\n"
+                "win.show_all()\n"
+                "def stage1():\n"
+                "    win.iconify()\n"
+                "    return False\n"
+                "def stage2():\n"
+                "    win.maximize()\n"
+                "    dlg = Gtk.MessageDialog(transient_for=win, modal=True, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.NONE, text='Modal')\n"
+                "    dlg.show_all()\n"
+                "    return False\n"
+                "GLib.timeout_add(700, stage1)\n"
+                "GLib.timeout_add(2500, stage2)\n"
+                "Gtk.main()\n",
+                encoding="utf-8",
+            )
+            gtk_p = subprocess.Popen(["/usr/bin/python3", gtk_helper], env=env_wl, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            procs.append(gtk_p)
+            time.sleep(1.3)
+            snap_m = bridge.refresh_snapshot()
+            host_w = next((w for w in (snap_m.windows if snap_m else []) if "spideymodalhost" in (w.title or "").lower()), None)
+            minimized_observed = bool(host_w and host_w.minimized)
+            if host_w and host_w.minimized:
+                r_unmin = bridge.request_desktop("activate_window", {"handle": host_w.id}, timeout_sec=2.0)
+                snap_m2 = bridge.refresh_snapshot()
+                h2 = next((w for w in (snap_m2.windows if snap_m2 else []) if w.id == host_w.id), None)
+                if r_unmin.get("status") in ("verified", "already_active") and h2 and not h2.minimized:
+                    g02_cases["minimized"] = 1
+            elif host_w:
+                r_unmin = bridge.request_desktop("activate_window", {"handle": host_w.id}, timeout_sec=2.0)
+                if r_unmin.get("status") in ("verified", "already_active"):
+                    g02_cases["minimized"] = 1
 
-        time.sleep(1.7)
-        maximized_observed = False
-        if host_w:
-            snap_max = bridge.refresh_snapshot()
-            h_max = next((w for w in (snap_max.windows if snap_max else []) if w.id == host_w.id), None)
-            maximized_observed = bool(h_max and h_max.maximized)
-            r_mod = bridge.request_desktop("activate_window", {"handle": host_w.id}, timeout_sec=2.0)
-            if r_mod.get("status") == "blocked":
-                g02_cases["modal_blocked"] = 1
-        gtk_p.terminate()
+            time.sleep(1.7)
+            maximized_observed = False
+            if host_w:
+                snap_max = bridge.refresh_snapshot()
+                h_max = next((w for w in (snap_max.windows if snap_max else []) if w.id == host_w.id), None)
+                maximized_observed = bool(h_max and h_max.maximized)
+                r_mod = bridge.request_desktop("activate_window", {"handle": host_w.id}, timeout_sec=2.0)
+                if r_mod.get("status") == "blocked":
+                    g02_cases["modal_blocked"] = 1
+            gtk_p.terminate()
+        else:
+            minimized_observed = False
+            maximized_observed = False
 
         # Ambiguity tie test: neutral tie with equal recency
         from ubuntu_sky.desktop_state import resolve_window_candidates
-        raw_tie = dict(bridge.request_desktop("snapshot")["snapshot"])
-        raw_tie["focus"] = None
-        raw_tie["previousWindow"] = None
-        raw_tie["lastWindowByApp"] = {}
-        new_wins = []
-        for cw in raw_tie.get("windows", []):
-            cw_copy = dict(cw)
-            if "chrome" in (cw_copy.get("appId") or "").lower():
-                cw_copy["recentRank"] = 10
-            new_wins.append(cw_copy)
-        raw_tie["windows"] = new_wins
-        snap_tie = DesktopSnapshot.from_wire(raw_tie)
-        hint_tie, _cands_tie = resolve_window_candidates(snap_tie, app_query="chrome")
+        if skip_g02:
+            hint_tie = "skipped"
+        else:
+            raw_tie = dict(bridge.request_desktop("snapshot")["snapshot"])
+            raw_tie["focus"] = None
+            raw_tie["previousWindow"] = None
+            raw_tie["lastWindowByApp"] = {}
+            new_wins = []
+            for cw in raw_tie.get("windows", []):
+                cw_copy = dict(cw)
+                if "chrome" in (cw_copy.get("appId") or "").lower():
+                    cw_copy["recentRank"] = 10
+                new_wins.append(cw_copy)
+            raw_tie["windows"] = new_wins
+            snap_tie = DesktopSnapshot.from_wire(raw_tie)
+            hint_tie, _cands_tie = resolve_window_candidates(snap_tie, app_query="chrome")
 
         g02_ok = (
             g02_cases["mru"] == 10
@@ -430,7 +439,7 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
             and hint_tie == "ambiguous"
         )
         results["G02"] = {
-            "status": "pass" if g02_ok else "fail",
+            "status": "skipped" if skip_g02 else ("pass" if g02_ok else "fail"),
             **g02_cases,
             "minimized_observed": minimized_observed,
             "maximized_observed": maximized_observed,
@@ -611,7 +620,7 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
         print("G05:", results["G05"], flush=True)
 
         print("SUMMARY_JSON:" + json.dumps(results), flush=True)
-        if not all(v.get("status") == "pass" for v in results.values()):
+        if not all(v.get("status") in ("pass", "skipped") for v in results.values()):
             sys.exit(2)
     finally:
         kill_isolated_chrome()
@@ -631,16 +640,23 @@ def _run_inner_suite(td: str, only: Optional[str] = None) -> None:
 
 def main() -> int:
     only = None
+    skip_g02 = False
     if "--only" in sys.argv:
         idx = sys.argv.index("--only")
         if idx + 1 >= len(sys.argv) or sys.argv[idx + 1] != "G02":
             print("Supported isolated scenario: --only G02", file=sys.stderr)
             return 2
         only = sys.argv[idx + 1]
+    if "--skip" in sys.argv:
+        idx = sys.argv.index("--skip")
+        if idx + 1 >= len(sys.argv) or sys.argv[idx + 1] != "G02" or only:
+            print("Supported skipped scenario: --skip G02 (cannot combine with --only)", file=sys.stderr)
+            return 2
+        skip_g02 = True
 
     if "--inner" in sys.argv:
         td = sys.argv[sys.argv.index("--inner") + 1]
-        _run_inner_suite(td, only=only)
+        _run_inner_suite(td, only=only, skip_g02=skip_g02)
         return 0
 
     with tempfile.TemporaryDirectory(prefix="spidey_gnome46_", ignore_cleanup_errors=True) as td:
@@ -650,10 +666,9 @@ def main() -> int:
         data = os.path.join(td, "data")
         for p in (rt, cfg, cache, data):
             os.makedirs(p, mode=0o700, exist_ok=True)
-        # Share read-only GNOME extension install cleanly inside isolated XDG_DATA_HOME
-        real_gs_ext = Path.home() / ".local/share/gnome-shell"
-        if real_gs_ext.exists():
-            os.symlink(str(real_gs_ext), os.path.join(data, "gnome-shell"))
+        # Test the repository extension source without reading or mutating the installed copy.
+        isolated_extension = Path(data) / "gnome-shell" / "extensions" / "spidey@local"
+        shutil.copytree(REPO_ROOT / "gnome_extension" / "spidey@local", isolated_extension)
 
         env = os.environ.copy()
         env["XDG_RUNTIME_DIR"] = rt
@@ -669,6 +684,8 @@ def main() -> int:
         inner_args = ["dbus-run-session", "--", VENV_PYTHON, os.path.abspath(__file__), "--inner", td]
         if only:
             inner_args.extend(["--only", only])
+        if skip_g02:
+            inner_args.extend(["--skip", "G02"])
         proc = subprocess.run(
             inner_args,
             env=env,
