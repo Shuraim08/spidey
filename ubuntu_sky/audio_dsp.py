@@ -217,10 +217,10 @@ class AudioIntelligenceProcessor:
 
         snr_req = 3.4 - (self.mic_sensitivity * 1.6)
         if ai_speaking:
-            barge_factor = 1.8 - (self.interruption_sensitivity * 0.7)
+            barge_factor = 2.0 - (self.interruption_sensitivity * 0.7)
             snr_req *= barge_factor
 
-        min_floor = 0.0045 if not ai_speaking else 0.011
+        min_floor = 0.0045 if not ai_speaking else 0.015
         echo_floor = playback_rms * (0.55 - 0.25 * self.interruption_sensitivity) if ai_speaking else 0.0
         energy_threshold = max(min_floor, self._noise_floor * snr_req, echo_floor)
 
@@ -290,7 +290,7 @@ class AudioIntelligenceProcessor:
                 self._last_speech_frame_mono = time.monotonic()
                 if len(self._pending_frames) < 40:
                     self._pending_frames.append(cleaned_i16)
-                if ai_speaking and self._speech_streak >= 4 and not self._tentative_ducking:
+                if ai_speaking and self._speech_streak >= 7 and not self._tentative_ducking:
                     self._tentative_ducking = True
                     barge_in_tentative = True
 

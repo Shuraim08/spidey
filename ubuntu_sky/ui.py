@@ -842,10 +842,10 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         tbox.setSpacing(1)
         self.title_lbl = QtWidgets.QLabel("SPIDEY", self.pill)
         self.title_lbl.setObjectName("TitleLabel")
-        self.status_lbl = QtWidgets.QLabel("Dormant · Wayland", self.pill)
+        self.status_lbl = QtWidgets.QLabel("Dormant · Ready", self.pill)
         self.status_lbl.setObjectName("StatusLabel")
-        self.status_lbl.setMinimumWidth(115)
-        self.status_lbl.setMaximumWidth(155)
+        self.status_lbl.setMinimumWidth(120)
+        self.status_lbl.setMaximumWidth(185)
         tbox.addWidget(self.title_lbl)
         tbox.addWidget(self.status_lbl)
         pill_l.addLayout(tbox)
@@ -1156,10 +1156,21 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         if self._mode != "pill":
             self.set_interface_mode("pill")
         self._expanded = not self._expanded
-        self.drawer.setVisible(self._expanded)
         self.expand_btn.setText("▴" if self._expanded else "▾")
         if self._expanded:
             self._refresh_history_list()
+            self.drawer.setVisible(True)
+            if not getattr(self.cfg, "reduced_motion", False):
+                anim = QtCore.QPropertyAnimation(self.drawer, b"maximumHeight", self)
+                anim.setDuration(180)
+                anim.setStartValue(0)
+                anim.setEndValue(440)
+                anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+                anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+            else:
+                self.drawer.setMaximumHeight(440)
+        else:
+            self.drawer.setVisible(False)
         self._apply_window_size()
 
     def _on_core_clicked(self) -> None:

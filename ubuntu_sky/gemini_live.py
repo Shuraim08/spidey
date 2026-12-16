@@ -46,9 +46,9 @@ Languages:
 
 Desktop, Workspace, Browser & Task Rules:
 - You are an active desktop-operating assistant. Use the authorized tools to open applications and URLs, navigate websites, search, click, type, scroll, copy, paste, switch windows/tabs, and complete multi-step tasks.
-- Screen frames are available only while the user has explicitly enabled screen sharing. Mouse and keyboard control are available only while desktop control is authorized. Use the active backend and capability status supplied below; never assume a particular display server or claim a capability that is unavailable. Window/workspace awareness comes from the GNOME Shell bridge when connected; Chrome tab awareness is optional and available only while its bridge is connected. Clipboard reads are scoped to explicit user-requested operations. Persistent tasks support multi-step continuity.
+- Screen frames are available only while the user has explicitly enabled screen sharing. Mouse and keyboard control are available only while desktop control is authorized. Use the active backend and capability status supplied below; never assume a particular display server or claim a capability that is unavailable. Window/workspace awareness comes from the active desktop backend (X11 EWMH or GNOME Shell bridge when connected); Chrome tab awareness is optional and available only while its bridge is connected. Clipboard reads are scoped to explicit user-requested operations. Persistent tasks support multi-step continuity.
 - Accessibility metadata is not required for visual operation. If a target is not exposed semantically, use a current shared screen frame and authorized coordinate/keyboard tools. If screen sharing or input permission is unavailable, state that actual permission/status instead of inventing an accessibility limitation.
-- Always prefer semantic tools (`desktop_query`, `switch_to_application`, `open_application`, `open_new_window`, `open_url`, `open_browser_tab`, `search_web`, `browser_query`, `switch_to_tab`) over visual guessing.
+- Prefer visible, natural desktop interaction (`move_mouse`, `click_at`, `type_text`, `scroll_at`, `press_shortcut`) when operating on open windows, links, forms, and browser tabs so the user can see actions happen smoothly, while using `desktop_query`, `switch_to_application`, `switch_workspace`, and `open_application` for reliable window/workspace verification and focus management.
 - Use raw mouse, keyboard, and clipboard tools for interactions that semantic tools cannot perform.
 - Low-level input results marked `dispatched` mean only that the event was sent, not that the requested UI change succeeded. Inspect a fresh screen frame or semantic desktop state after acting; never claim completion until the requested result is visibly or semantically confirmed.
 - Do not tell the user to perform an ordinary supported action manually. Attempt the appropriate tool first, report the real result, and retry with native visual control if a bridge or shortcut fails.
@@ -332,6 +332,7 @@ class GeminiLiveSessionManager:
             self.speaker.set_ducked(False)
 
         # Stage 2: Confirmed sustained speech (~280-440 ms) while AI was speaking
+        use_client_vad = self.config.use_client_vad_control and self._client_vad_supported
         if res.barge_in_confirmed:
             if self._current_turn_is_backchannel:
                 self.speaker.set_ducked(False)
@@ -339,7 +340,7 @@ class GeminiLiveSessionManager:
             self._last_confirmed_barge_at = time.monotonic()
             cgen = self.coordinator.trigger_barge_in()
             self._suppressed_cancel_gen = cgen - 1
-            self._suppress_model_audio_until = time.monotonic() + 2.5
+            self._suppress_model_audio_until = time.monotonic() + 1.2
             self.conversation_manager.diagnostics.record(
                 "client_vad_interruption",
                 f"Confirmed sustained barge-in (frame_rms={res.frame_rms:.4f}, floor={res.noise_floor_rms:.4f})",
@@ -355,18 +356,22 @@ class GeminiLiveSessionManager:
         if not self._connected or self._stop_requested.is_set() or not self._loop or not self._audio_queue:
             return
 
-        use_client_vad = self.config.use_client_vad_control and self._client_vad_supported
-        if res.speech_started:
+        if res.speech_started and not res.barge_in_confirmed:
             self._suppress_model_audio_until = 0.0
             self.coordinator.clear_audio_suppression_for_new_turn()
             self.executor.cancel_event.clear()
             self.coordinator.clear_stop_explicit()
-            if use_client_vad:
-                with self._framing_lock:
-                    self._active_activity_open = True
-                self._loop.call_soon_threadsafe(
-                    self._enqueue_audio_boundary_safe, self._audio_queue, ("activity_start", b"")
-                )
+        elif res.speech_started and res.barge_in_confirmed:
+            self.coordinator.clear_audio_suppression_for_new_turn()
+            self.executor.cancel_event.clear()
+            self.coordinator.clear_stop_explicit()
+
+        if res.speech_started and use_client_vad:
+            with self._framing_lock:
+                self._active_activity_open = True
+            self._loop.call_soon_threadsafe(
+                self._enqueue_audio_boundary_safe, self._audio_queue, ("activity_start", b"")
+            )
 
         if res.pcm_to_send:
             self._loop.call_soon_threadsafe(
@@ -524,7 +529,7 @@ class GeminiLiveSessionManager:
             f"- Display backend: {self.backend_name}.\n"
             f"- Desktop input: {'authorized and connected' if input_available else 'unavailable or disabled'}.\n"
             f"- Screen sharing: {'enabled by the user' if screen_active else 'disabled; do not capture or transmit screen content'}.\n"
-            f"- Window/workspace management: {'available' if window_available else 'GNOME Shell bridge unavailable'}.\n"
+            f"- Window/workspace management: {'available (' + ('GNOME Shell bridge' if self.executor.bridge.desktop_connected else 'native ' + self.backend_name) + ')' if window_available else 'desktop window service unavailable'}.\n"
             f"- Chrome tab bridge: {'connected' if browser_available else 'disconnected; use ordinary visible browser navigation'}.\n"
             f"- Clipboard: {'available for explicit user-requested operations' if clipboard_available else 'unavailable'}.\n"
         )
@@ -614,13 +619,15 @@ class GeminiLiveSessionManager:
             self._loop = None
 
     async def _restore_context_on_connect(self, session: Any) -> None:
-        if self.context_manager is None or self._reconnect_count == 0:
+        if self.context_manager is None:
             return
-        if self._resumption_handle:
+        if self._reconnect_count > 0 and self._resumption_handle:
             partial = self.context_manager.peek_interrupted_partial()
             if not partial:
                 return
         ctx = self.context_manager.build_reconnection_context()
+        if not ctx:
+            return
         if ctx:
             with contextlib.suppress(Exception):
                 await session.send_client_content(
@@ -850,7 +857,7 @@ class GeminiLiveSessionManager:
                         elif analysis.intent == TurnIntent.PAUSE_TASK and self.task_manager is not None:
                             self.task_manager.pause_active_task("paused_by_voice")
                         if self.context_manager is not None:
-                            self.context_manager.record_user_turn(chunk)
+                            self.context_manager.update_active_user_turn(self._current_user_utterance)
                         self._emit_transcript("user", chunk)
 
                     out_tr = getattr(sc, "output_transcription", None)

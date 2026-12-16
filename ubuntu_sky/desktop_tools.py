@@ -964,6 +964,23 @@ class DesktopActionExecutor:
                     "duckduckgo": "https://duckduckgo.com/?q=",
                 }
                 url = engine_urls.get(engine, engine_urls["google"]) + quote_plus(query)
+                if self.router is not None:
+                    snap = self.router._fresh_snapshot(tok)[0] if hasattr(self.router, "_fresh_snapshot") else None
+                    has_browser = bool(
+                        snap and any(
+                            any(b in ((w.app_id or "") + " " + w.wm_class).lower() for b in ("chrome", "chromium", "firefox"))
+                            for w in snap.windows
+                        )
+                    )
+                    if has_browser:
+                        return self._execute_locked(
+                            "open_browser_tab",
+                            {"url": url},
+                            tok,
+                            task_id=task_id,
+                            step_index=step_index,
+                            effective_scope=effective_scope,
+                        )
                 return self._execute_locked(
                     "open_url",
                     {"url": url},
@@ -992,10 +1009,12 @@ class DesktopActionExecutor:
                                 return sw
                 ctrl = self._require_input(tok)
                 ctrl.hotkey(["ctrl", "t"])
-                time.sleep(0.25)
+                time.sleep(0.35)
                 if url:
                     ctrl.hotkey(["ctrl", "l"])
+                    time.sleep(0.1)
                     ctrl.type_text(url, char_delay=sp["char_delay"], cancel_event=tok)
+                    time.sleep(0.08)
                     ctrl.press_key("enter")
                 self._push_fresh_frame()
                 return {"status": "ok", "new_tab": True, "url": url or None}
@@ -1307,7 +1326,7 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="launch_application",
-            description="Alias of open_application restricted strictly to allowlisted Ubuntu desktop entries.",
+            description="Alias of open_application for installed Ubuntu desktop entries.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}, "required": ["app_name"]},
         ),

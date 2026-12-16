@@ -119,6 +119,19 @@ def resolve_allowlisted_app_ids(app_query: str, *, allow_installed_exact: bool =
             if q == did.lower() or q == stem or q == disp_name:
                 if did not in ordered:
                     ordered.append(did)
+        # Word-token / substring fallback across installed .desktop entries (any installed Ubuntu app)
+        if not ordered and len(q) >= 2:
+            for did, (_p, disp_name) in installed.items():
+                stem = did[:-8].lower() if did.endswith(".desktop") else did.lower()
+                if f" {q} " in f" {disp_name} " or q in stem.split("."):
+                    if did not in ordered:
+                        ordered.append(did)
+            if not ordered:
+                for did, (_p, disp_name) in installed.items():
+                    stem = did[:-8].lower() if did.endswith(".desktop") else did.lower()
+                    if q in disp_name or q in stem:
+                        if did not in ordered:
+                            ordered.append(did)
 
     # Prioritize installed IDs first while preserving known alias IDs for running Shell window matching
     present = [did for did in ordered if did in installed]

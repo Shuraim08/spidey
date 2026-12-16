@@ -337,7 +337,7 @@ class AudioPlayback:
 
     def set_ducked(self, ducked: bool) -> None:
         """Gently ducks playback during tentative speech before confirming interruption."""
-        self._duck_gain = 0.25 if ducked else 1.0
+        self._duck_gain = 0.45 if ducked else 1.0
 
     def set_expecting_stream(self, active: bool) -> None:
         self._expecting_stream = bool(active)
