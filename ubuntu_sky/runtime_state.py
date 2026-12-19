@@ -272,6 +272,10 @@ class RuntimeState:
         with self._lock:
             if cap == "desktop_input":
                 self._desktop_control_consent = True
+                if self._mode == ControlMode.STOPPED and self._stop_reason == "desktop_control_disabled":
+                    self.coordinator.clear_stop_explicit()
+                    self._mode = ControlMode.RUNNING
+                    self._stop_reason = ""
             elif cap in ("screen_sharing", "screen_capture"):
                 self._screen_sharing_consent = True
             elif cap == "browser_bridge":
@@ -283,6 +287,9 @@ class RuntimeState:
         with self._lock:
             if cap == "desktop_input":
                 self._desktop_control_consent = False
+                self._mode = ControlMode.STOPPED
+                self._stop_reason = "desktop_control_disabled"
+                self.coordinator.trigger_stop("desktop_control_disabled")
             elif cap in ("screen_sharing", "screen_capture"):
                 self._screen_sharing_consent = False
                 self._screen_sharing_active = False

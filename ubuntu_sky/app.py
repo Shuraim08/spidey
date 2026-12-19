@@ -1232,7 +1232,6 @@ class SpideyApp(QtCore.QObject):
             self.runtime_state.grant("desktop_input")
         else:
             self.runtime_state.revoke("desktop_input")
-            self.coordinator.trigger_stop("desktop_control_disabled")
             self.mutation_queue.cancel_and_drain("desktop_control_disabled")
             self.approvals.revoke_all()
         if self.display_info.kind is not DisplayBackendKind.X11 or self.live is None:

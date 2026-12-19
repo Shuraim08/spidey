@@ -171,7 +171,7 @@ def test_runtime_state_notifies_subscribers_on_transition():
         rt.stop("emergency_stop")
         rt.resume(by_user=True)
         assert seen == [
-            (False, ControlMode.RUNNING),
+            (False, ControlMode.STOPPED),
             (True, ControlMode.RUNNING),
             (False, ControlMode.STOPPED),
             (True, ControlMode.RUNNING),

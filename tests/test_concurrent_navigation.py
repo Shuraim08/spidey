@@ -212,7 +212,6 @@ class NavigationTests(unittest.TestCase):
         self.d.snapshot.return_value = replace(snapshot(), locked=True)
         self.assertEqual(self.tool()["status"], "denied")
         self.ex.runtime_state.revoke("desktop_input")
-        self.c.trigger_stop("desktop_control_disabled")
         self.d.snapshot.return_value = snapshot()
         self.assertEqual(self.tool(call_id="disabled")["status"], "interrupted")
         self.b.request_browser.assert_not_called()
