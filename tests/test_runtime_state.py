@@ -244,3 +244,99 @@ def test_ui_backend_badge_and_separate_gemini_desktop_pills(monkeypatch):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_router_and_executor_consent_shims_are_readonly():
+    coord = GenerationCoordinator()
+    rt = RuntimeState("x11", coordinator=coord, desktop_control_consent=True, browser_bridge_consent=True)
+    bridge = _fake_bridge()
+    router = IntentRouter(bridge, coord, runtime_state=rt)
+    ex = DesktopActionExecutor(_fake_ctrl(), None, coordinator=coord, bridge=bridge, router=router, runtime_state=rt)
+    try:
+        with pytest.raises(AttributeError):
+            router.allow_desktop_control = False  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            router.allow_browser_bridge = False  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            ex.allow_desktop_control = False  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            ex.allow_browser_bridge = False  # type: ignore[misc]
+    finally:
+        ex.mutation_queue.close()
+
+
+def test_capability_flip_and_back_within_debounce_sends_nothing():
+    import asyncio
+    import logging
+
+    coord = GenerationCoordinator()
+    rt = RuntimeState("x11", coordinator=coord, desktop_control_consent=True, input_ready=True, gemini_connected=True)
+    ex = DesktopActionExecutor(_fake_ctrl(), None, coordinator=coord, runtime_state=rt)
+    live = GeminiLiveSessionManager(
+        SkyConfig(),
+        ex,
+        None,
+        MagicMock(),
+        MagicMock(),
+        coordinator=coord,
+        runtime_state=rt,
+        backend_name="x11",
+    )
+    try:
+        live._build_system_instruction()
+        live._cap_debounce_sec = 0.08
+        loop = asyncio.new_event_loop()
+        live._loop = loop
+        live._text_queue = asyncio.Queue(maxsize=16)
+        live._connected = True
+
+        # Flip input_ready False -> True within debounce window: nothing should be queued or sent
+        rt.set_ready(input_ready=False, input_reason="restarting")
+        rt.set_ready(input_ready=True, input_reason="ready")
+        time.sleep(0.16)
+        loop.run_until_complete(asyncio.sleep(0))
+        assert live._text_queue.empty()
+
+        # Genuine persistent change queues a ("context", ...) update and sends with turn_complete=False
+        rt.set_ready(input_ready=False, input_reason="disconnected")
+        time.sleep(0.16)
+        loop.run_until_complete(asyncio.sleep(0))
+        assert not live._text_queue.empty()
+
+        sent_client = []
+        sent_realtime = []
+
+        class FakeSession:
+            async def send_client_content(self, **kwargs):
+                sent_client.append(kwargs)
+                live._stop_requested.set()
+
+            async def send_realtime_input(self, **kwargs):
+                sent_realtime.append(kwargs)
+
+        log_records = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                log_records.append(record.getMessage())
+
+        logger = logging.getLogger("spidey.live")
+        handler = CaptureHandler()
+        logger.addHandler(handler)
+        prev_level = logger.level
+        logger.setLevel(logging.INFO)
+        try:
+            loop.run_until_complete(live._send_text_loop(FakeSession()))
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(prev_level)
+            loop.close()
+
+        assert sent_realtime == []
+        assert len(sent_client) == 1
+        assert sent_client[0]["turn_complete"] is False
+        assert "turn_complete=False" in "\n".join(log_records)
+    finally:
+        live._unsub_runtime_state()
+        ex.mutation_queue.close()
+

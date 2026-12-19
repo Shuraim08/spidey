@@ -280,6 +280,7 @@ class DesktopBridgeServer:
         enforce_shell_dbus_pid: bool = True,
         pairing_callback: Optional[Callable[[int, int], bool]] = None,
         on_snapshot: Optional[Callable[[DesktopSnapshot], None]] = None,
+        on_connection_changed: Optional[Callable[[bool, bool], None]] = None,
     ) -> None:
         self.state = state_cache or DesktopStateCache()
         self.browser = browser_state or BrowserBridgeState()
@@ -287,6 +288,7 @@ class DesktopBridgeServer:
         self._enforce_shell_dbus_pid = enforce_shell_dbus_pid
         self._pairing_callback = pairing_callback
         self._on_snapshot = on_snapshot
+        self._on_connection_changed = on_connection_changed
 
         self._lock = threading.RLock()
         self._running = False
@@ -393,6 +395,13 @@ class DesktopBridgeServer:
                 except OSError:
                     pass
 
+    def _notify_connection_changed(self) -> None:
+        if self._on_connection_changed is not None:
+            try:
+                self._on_connection_changed(self.desktop_connected, self.browser_connected)
+            except Exception:
+                pass
+
     def _revoke_desktop_locked(self, reason: str) -> None:
         self._desk_cap = ""
         self._desk_pid = None
@@ -410,6 +419,7 @@ class DesktopBridgeServer:
     def revoke_desktop_on_lock_or_owner_change(self, reason: str = "revoked") -> None:
         with self._lock:
             self._revoke_desktop_locked(reason)
+        self._notify_connection_changed()
 
     def _verify_desktop_peer(self, pid: int, uid: int) -> bool:
         if uid != os.getuid():
@@ -508,6 +518,7 @@ class DesktopBridgeServer:
                 self._desk_pid = pid
                 self._desk_cap = cap
                 self._desk_seq = 0
+            self._notify_connection_changed()
 
             last_peer_seq = 0
             while self._running:
@@ -542,14 +553,18 @@ class DesktopBridgeServer:
         except Exception as exc:
             log.debug("Desktop peer ended: %s", exc)
         finally:
+            changed = False
             with self._lock:
                 if self._desk_conn is conn:
                     self._revoke_desktop_locked("desktop_disconnected")
+                    changed = True
                 else:
                     try:
                         conn.close()
                     except Exception:
                         pass
+            if changed:
+                self._notify_connection_changed()
 
     def request_desktop(
         self,
@@ -673,7 +688,9 @@ class DesktopBridgeServer:
                     with self._lock:
                         self._brow_conns[profile_id] = conn
                     write_framed_json(conn, {"v": PROTOCOL_VERSION, "op": "hello_ok", "paired": True})
+                    self._notify_connection_changed()
                 elif op == "tabs_snapshot":
+                    newly_registered = False
                     if not profile_id:
                         ext_id = str(msg.get("extensionId", "")).strip()[:64]
                         if not ext_id:
@@ -681,6 +698,7 @@ class DesktopBridgeServer:
                         profile_id = str(msg.get("profileId", "")).strip()[:64] or f"prof_{_pid}"
                         with self._lock:
                             self._brow_conns[profile_id] = conn
+                            newly_registered = True
                     self.browser.update_profile_snapshot(
                         profile_id=profile_id,
                         profile_alias=str(msg.get("profileAlias", "default")),
@@ -690,6 +708,8 @@ class DesktopBridgeServer:
                         background_navigation=msg.get("backgroundNavigation") is True,
                     )
                     self.browser.reconcile_focus_pairing(profile_id, self.state.get())
+                    if newly_registered:
+                        self._notify_connection_changed()
                 elif op == "reply":
                     rid = str(msg.get("requestId", ""))
                     with self._lock:
@@ -701,11 +721,15 @@ class DesktopBridgeServer:
         except Exception as exc:
             log.debug("Browser host connection ended: %s", exc)
         finally:
+            brow_removed = False
             if profile_id:
                 self.browser.clear_profile(profile_id)
                 with self._lock:
                     if self._brow_conns.get(profile_id) is conn:
                         self._brow_conns.pop(profile_id, None)
+                        brow_removed = True
+            if brow_removed:
+                self._notify_connection_changed()
             try:
                 conn.close()
             except Exception:

@@ -283,6 +283,7 @@ class SpideyApp(QtCore.QObject):
         self.desktop_bridge = DesktopBridgeServer(
             state_cache=self.desktop_state,
             on_snapshot=self._on_desktop_snapshot,
+            on_connection_changed=self._on_bridge_connection_changed,
         )
         try:
             self.desktop_bridge.start()
@@ -492,6 +493,14 @@ class SpideyApp(QtCore.QObject):
         finally:
             if self.clipboard_broker.read_text() == text:
                 self.clipboard_broker.restore(snapshot)
+
+    def _on_bridge_connection_changed(self, desktop_connected: bool, browser_connected: bool) -> None:
+        win_ready = bool(desktop_connected or self.x11_window_manager is not None)
+        self.runtime_state.set_ready(
+            window_service_ready=win_ready,
+            workspace_service_ready=win_ready,
+            browser_bridge_ready=bool(browser_connected),
+        )
 
     def _on_desktop_snapshot(self, snap: DesktopSnapshot) -> None:
         self.runtime_state.set_ready(session_locked=bool(snap.locked))
@@ -880,11 +889,17 @@ class SpideyApp(QtCore.QObject):
                 if want_control:
                     input_ctrl = self._new_x11_input()
                     self.input_ctrl = input_ctrl
+                    self.runtime_state.set_ready(input_ready=True, input_reason="ready")
+                else:
+                    self.runtime_state.set_ready(input_ready=False, input_reason="Desktop control disabled")
                 if want_screencast:
                     screen_cap = self._new_x11_screen_capture()
                     self.screen_cap = screen_cap
                     screen_cap.start()
                     screen_cap.wait_for_frame(timeout_sec=5.0)
+                    self.runtime_state.set_ready(screen_ready=True, screen_sharing_active=True, screen_reason="ready")
+                else:
+                    self.runtime_state.set_ready(screen_ready=False, screen_sharing_active=False, screen_reason="disabled")
             else:
                 from ubuntu_sky.input_ei import WaylandInputController
                 from ubuntu_sky.portal import DesktopPortalSession
@@ -909,6 +924,12 @@ class SpideyApp(QtCore.QObject):
                         input_ctrl = WaylandInputController(eis_fd)
                         self.input_ctrl = input_ctrl
                         input_ctrl.start(timeout_sec=5.0)
+                        self.runtime_state.set_ready(input_ready=True, input_reason="ready")
+                    else:
+                        self.runtime_state.set_ready(
+                            input_ready=False,
+                            input_reason="RemoteDesktop grant unavailable" if want_control else "Desktop control disabled",
+                        )
 
                     if want_screencast and grants.pipewire_fd is not None:
                         stream, stream_mapper = _bind_stream_to_region(grants, input_ctrl)
@@ -917,6 +938,9 @@ class SpideyApp(QtCore.QObject):
                             self.screen_cap = screen_cap
                             screen_cap.start()
                             screen_cap.wait_for_frame(timeout_sec=5.0)
+                            self.runtime_state.set_ready(screen_ready=True, screen_sharing_active=True, screen_reason="ready")
+                        else:
+                            self.runtime_state.set_ready(screen_ready=False, screen_sharing_active=False, screen_reason="ScreenCast returned no stream")
 
             aec_active = False
             if self.cfg.echo_cancellation:

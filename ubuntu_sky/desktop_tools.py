@@ -121,18 +121,6 @@ class DesktopActionExecutor:
                 workspace_service_ready=True,
                 mode=(ControlMode.STOPPED if self.coordinator.stopped else ControlMode.RUNNING),
             )
-        if runtime_state is not None or router is not None:
-            if allow_desktop_control is not None:
-                if allow_desktop_control:
-                    self.runtime_state.grant("desktop_input")
-                else:
-                    self.runtime_state.revoke("desktop_input")
-            if allow_browser_bridge is not None:
-                if allow_browser_bridge:
-                    self.runtime_state.grant("browser_bridge")
-                else:
-                    self.runtime_state.revoke("browser_bridge")
-
         self.router = router or IntentRouter(
             self.bridge,
             self.coordinator,
@@ -194,26 +182,9 @@ class DesktopActionExecutor:
     def allow_desktop_control(self) -> bool:
         return self.runtime_state.snapshot().desktop_control_consent
 
-    @allow_desktop_control.setter
-    def allow_desktop_control(self, enabled: bool) -> None:
-        if enabled:
-            self.runtime_state.grant("desktop_input")
-        else:
-            self.runtime_state.revoke("desktop_input")
-            self.coordinator.trigger_stop("desktop_control_disabled")
-            self.mutation_queue.cancel_and_drain("desktop_control_disabled")
-            self.approvals.revoke_all()
-
     @property
     def allow_browser_bridge(self) -> bool:
         return self.runtime_state.snapshot().browser_bridge_consent
-
-    @allow_browser_bridge.setter
-    def allow_browser_bridge(self, enabled: bool) -> None:
-        if enabled:
-            self.runtime_state.grant("browser_bridge")
-        else:
-            self.runtime_state.revoke("browser_bridge")
 
     def set_turn_context(self, turn_id: str, scope: Optional[ActionScope]) -> None:
         self._active_turn_id = turn_id

@@ -206,12 +206,12 @@ def test_u01_switch_window_unavailable_nomatch_ambiguous_disabled_stopped():
     b_tie.request_desktop.assert_not_called()
 
     # 4) Desktop control disabled -> denied/unavailable
-    ex3.allow_desktop_control = False
+    ex3.runtime_state.revoke("desktop_input")
     r4 = ex3.execute("switch_window", {"query": "Chrome"})
     assert r4["status"] in ("denied", "unavailable")
 
     # 5) Stopped execution -> interrupted
-    ex3.allow_desktop_control = True
+    ex3.runtime_state.grant("desktop_input")
     ex3.interrupt()
     r5 = ex3.execute("switch_to_application", {"app": "chrome"})
     assert r5["status"] == "interrupted"

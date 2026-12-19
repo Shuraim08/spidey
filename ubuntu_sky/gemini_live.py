@@ -189,6 +189,7 @@ class GeminiLiveSessionManager:
         self.executor.on_frame_refresh = lambda jpg: self.push_video_frame(jpg, force=True)
         self._cap_notify_lock = threading.Lock()
         self._cap_notify_timer: Optional[threading.Timer] = None
+        self._cap_debounce_sec: float = 0.35
         self._last_sent_cap_summary: str = ""
         self._unsub_runtime_state = self.runtime_state.subscribe(self._on_runtime_state_changed)
 
@@ -567,25 +568,31 @@ class GeminiLiveSessionManager:
             return
         summary = self.runtime_state.render_capability_summary()
         with self._cap_notify_lock:
-            if summary == self._last_sent_cap_summary:
-                return
             if self._cap_notify_timer is not None:
                 self._cap_notify_timer.cancel()
-            self._cap_notify_timer = threading.Timer(0.35, self.notify_capabilities_changed)
+                self._cap_notify_timer = None
+            if summary == self._last_sent_cap_summary:
+                return
+            self._cap_notify_timer = threading.Timer(self._cap_debounce_sec, self.notify_capabilities_changed)
             self._cap_notify_timer.daemon = True
             self._cap_notify_timer.start()
 
     def notify_capabilities_changed(self) -> None:
-        """Pushes updated runtime capabilities to the active Live session when toggles/bridges change."""
+        """Pushes updated runtime capabilities without completing a user turn or triggering speech."""
         if not self._connected or self._stop_requested.is_set() or not self._loop or not self._text_queue:
             return
         summary = self.runtime_state.render_capability_summary()
         with self._cap_notify_lock:
+            if self._cap_notify_timer is not None:
+                self._cap_notify_timer.cancel()
+                self._cap_notify_timer = None
             if summary == self._last_sent_cap_summary:
                 return
             self._last_sent_cap_summary = summary
         msg = f"[Runtime Capability Update]\n{summary}"
-        self._loop.call_soon_threadsafe(self._enqueue_drop_oldest, self._text_queue, msg)
+        log.info("Queued mid-session capability update for Gemini Live (%d chars).", len(msg))
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._enqueue_drop_oldest, self._text_queue, ("context", msg))
 
     def _build_system_instruction(self) -> str:
         prompt = SPIDEY_SYSTEM_PROMPT
@@ -822,8 +829,16 @@ class GeminiLiveSessionManager:
     async def _send_text_loop(self, session: Any) -> None:
         assert self._text_queue is not None
         while not self._stop_requested.is_set():
-            text = await self._text_queue.get()
-            await session.send_realtime_input(text=text)
+            item = await self._text_queue.get()
+            if isinstance(item, tuple) and len(item) == 2 and item[0] == "context":
+                text = str(item[1])
+                log.info("Sending mid-session capability update to Gemini Live (turn_complete=False, %d chars).", len(text))
+                await session.send_client_content(
+                    turns=[types.Content(role="user", parts=[types.Part(text=text)])],
+                    turn_complete=False,
+                )
+            else:
+                await session.send_realtime_input(text=item)
 
     async def _capture_screen_loop(self) -> None:
         while not self._stop_requested.is_set():

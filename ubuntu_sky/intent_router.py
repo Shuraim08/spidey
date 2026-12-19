@@ -247,33 +247,14 @@ class IntentRouter:
             workspace_service_ready=True,
             mode=(ControlMode.STOPPED if coordinator.stopped else ControlMode.RUNNING),
         )
-        if runtime_state is not None:
-            if allow_desktop_control is not None:
-                self.allow_desktop_control = allow_desktop_control
-            if allow_browser_bridge is not None:
-                self.allow_browser_bridge = allow_browser_bridge
 
     @property
     def allow_desktop_control(self) -> bool:
         return self.runtime_state.snapshot().desktop_control_consent
 
-    @allow_desktop_control.setter
-    def allow_desktop_control(self, enabled: bool) -> None:
-        if enabled:
-            self.runtime_state.grant("desktop_input")
-        else:
-            self.runtime_state.revoke("desktop_input")
-
     @property
     def allow_browser_bridge(self) -> bool:
         return self.runtime_state.snapshot().browser_bridge_consent
-
-    @allow_browser_bridge.setter
-    def allow_browser_bridge(self, enabled: bool) -> None:
-        if enabled:
-            self.runtime_state.grant("browser_bridge")
-        else:
-            self.runtime_state.revoke("browser_bridge")
 
     def _desktop_allowed(self) -> Tuple[bool, str]:
         s = self.runtime_state.snapshot()

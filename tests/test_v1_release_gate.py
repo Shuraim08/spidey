@@ -92,7 +92,7 @@ def test_browser_bridge_unavailable_uses_native_visual_fallback(tmp_path):
     ctrl.logical_bounds = (0, 0, 2880, 1800)
     ctrl.cursor_position = (500.0, 500.0)
     ex = DesktopActionExecutor(ctrl, None, coordinator=coord, mutation_queue=mq, router=router, bridge=bridge, task_manager=tm)
-    ex.allow_browser_bridge = False
+    assert ex.allow_browser_bridge is False
 
     tok = coord.make_token(turn_id="t1")
     bq = ex.execute("browser_query", {"site": "youtube.com"}, token=tok, scope=ActionScope(ActionScopeKind.FULL_ASSISTANT, "check tabs"))

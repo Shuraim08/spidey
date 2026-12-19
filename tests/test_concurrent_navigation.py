@@ -197,7 +197,7 @@ class NavigationTests(unittest.TestCase):
         self.assertFalse(self.ctrl.method_calls)
 
     def test_disabled_bridge_uses_launcher(self):
-        self.ex.allow_browser_bridge = False
+        self.ex.runtime_state.revoke("browser_bridge")
         self.assertEqual(self.tool()["status"], "dispatched")
         self.b.request_browser.assert_not_called()
         self.launch.assert_called_once()
@@ -211,7 +211,8 @@ class NavigationTests(unittest.TestCase):
     def test_no_action_under_lock_or_revoked_consent(self):
         self.d.snapshot.return_value = replace(snapshot(), locked=True)
         self.assertEqual(self.tool()["status"], "denied")
-        self.ex.allow_desktop_control = False
+        self.ex.runtime_state.revoke("desktop_input")
+        self.c.trigger_stop("desktop_control_disabled")
         self.d.snapshot.return_value = snapshot()
         self.assertEqual(self.tool(call_id="disabled")["status"], "interrupted")
         self.b.request_browser.assert_not_called()
