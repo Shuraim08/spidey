@@ -54,7 +54,7 @@ async function sendTabsSnapshot() {
         const wins = await chrome.windows.getAll({populate: true});
         const tabsOut = [];
         for (const w of wins) {
-            if (w.incognito)
+            if (w.incognito || w.type !== 'normal')
                 continue;
             if (w.state && w.state !== 'minimized')
                 lastNonMinimizedState.set(w.id, w.state);
@@ -71,6 +71,7 @@ async function sendTabsSnapshot() {
             profileAlias: 'chrome',
             epoch: browserEpoch,
             extensionId: chrome.runtime.id,
+            backgroundNavigation: true,
             tabs: tabsOut,
         });
     } catch (_err) {
@@ -160,6 +161,82 @@ async function handleActivateTab(msg) {
     };
 }
 
+// The request owns one new inactive tab, never whichever tab the user selected.
+// Do not send URLs, result titles or query strings back in verification replies.
+const backgroundRequests = new Map();
+
+function destinationMatches(observed, expected) {
+    if (!observed)
+        return false;
+    const actual = new URL(observed);
+    if (actual.href === expected.href)
+        return true;
+    if (expected.origin === 'https://www.youtube.com' && expected.pathname === '/results'
+            && expected.searchParams.size === 1 && expected.searchParams.has('search_query')) {
+        return actual.origin === expected.origin && actual.pathname === expected.pathname
+            && actual.searchParams.get('search_query') === expected.searchParams.get('search_query');
+    }
+    return false;
+}
+
+async function createBackgroundTab(msg, port) {
+    if (msg.epoch !== browserEpoch || !Number.isSafeInteger(msg.windowId) || msg.windowId < 0)
+        return {status: 'stale'};
+    let expected = null;
+    if (typeof msg.url !== 'string' || msg.url.length > 4096)
+        return {status: 'denied'};
+    if (msg.url) {
+        try {
+            expected = new URL(msg.url);
+        } catch {
+            return {status: 'denied'};
+        }
+        if (!['https:', 'http:'].includes(expected.protocol) || expected.username || expected.password)
+            return {status: 'denied'};
+    }
+    const win = await chrome.windows.get(msg.windowId);
+    if (win.incognito || win.type !== 'normal' || win.id !== msg.windowId)
+        return {status: 'denied'};
+    if (port !== nativePort)
+        return {status: 'stale'};
+    const props = {active: false, windowId: win.id};
+    if (expected)
+        props.url = expected.href;
+    const tab = await chrome.tabs.create(props);
+    const identity = {windowId: win.id, tabId: tab.id};
+    if (tab.incognito || tab.windowId !== win.id || !Number.isSafeInteger(tab.id))
+        return {status: 'outcome_unknown'};
+    if (!expected)
+        return {...identity, status: 'verified', effect: 'tab_created'};
+    // Read only this tab. No extra permissions requested if metadata is absent.
+    const deadline = Date.now() + 7500;
+    for (let i = 0; i < 32 && Date.now() < deadline && port === nativePort; i++) {
+        const seen = await chrome.tabs.get(tab.id);
+        if (seen.id !== tab.id || seen.incognito || seen.windowId !== win.id)
+            break;
+        if (seen.status === 'complete' && !seen.pendingUrl) {
+            if (destinationMatches(seen.url, expected))
+                return {...identity, status: 'verified', effect: 'url_loaded'};
+            if (seen.url !== 'about:blank' && seen.url !== '')
+                break;
+        }
+        await new Promise(done => setTimeout(done, 250));
+    }
+    return {...identity, status: 'outcome_unknown'};
+}
+
+function handleBackgroundTab(msg, port) {
+    if (typeof msg.requestId !== 'string' || !msg.requestId)
+        return Promise.resolve({status: 'denied'});
+    if (backgroundRequests.has(msg.requestId))
+        return backgroundRequests.get(msg.requestId);
+    const task = createBackgroundTab(msg, port).catch(() => ({status: 'outcome_unknown'}));
+    backgroundRequests.set(msg.requestId, task);
+    if (backgroundRequests.size > 128)
+        backgroundRequests.delete(backgroundRequests.keys().next().value);
+    return task;
+}
+
 function connectNativeHost() {
     if (nativePort)
         return;
@@ -181,7 +258,11 @@ function connectNativeHost() {
         port.onMessage.addListener(async msg => {
             if (!msg || typeof msg !== 'object')
                 return;
-            if (msg.op === 'activate_tab') {
+            if (msg.op === 'open_background') {
+                const result = await handleBackgroundTab(msg, port);
+                if (port === nativePort)
+                    port.postMessage({v: PROTOCOL_VERSION, op: 'reply', requestId: msg.requestId, result});
+            } else if (msg.op === 'activate_tab') {
                 const res = await handleActivateTab(msg);
                 port.postMessage({v: PROTOCOL_VERSION, op: 'reply', requestId: msg.requestId || '', result: res});
             } else if (msg.op === 'snapshot') {

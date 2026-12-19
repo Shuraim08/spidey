@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "SPIDEY Private Tab Bridge",
-  "version": "1.0.0",
-  "description": "Local-only Native Messaging bridge enabling SPIDEY to switch to existing Chrome tabs without duplicate URLs or incognito access.",
+  "version": "1.0.1",
+  "description": "Local-only Native Messaging bridge enabling SPIDEY to open background tabs and switch to existing tabs without duplicate URLs or incognito access.",
   "incognito": "not_allowed",
   "permissions": [
     "nativeMessaging"

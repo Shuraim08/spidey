@@ -100,12 +100,15 @@ def test_browser_bridge_unavailable_uses_native_visual_fallback(tmp_path):
     assert bq["chrome_windows"][0]["window"] == "100"
 
     st = ex.execute("switch_to_tab", {"site": "youtube.com"}, token=coord.make_token(turn_id="t2"), scope=ActionScope(ActionScopeKind.BROWSER_TAB_ONLY, "switch to youtube", target_site="youtube.com"))
-    assert st["status"] == "verified"
+    # The title existed before the shortcut. It cannot prove a tab change.
+    assert st["status"] == "dispatched"
+    ctrl.hotkey.assert_called_once_with(["ctrl", "shift", "a"])
+    ctrl.press_key.assert_called_once_with("enter")
     assert st["method"] == "native_visual_tab_switch"
     mem.close()
 
 
-def test_partial_voice_transcription_never_traps_tool_call_in_chat_only(tmp_path):
+def test_partial_voice_transcription_does_not_authorize_clicks(tmp_path):
     mem = MemoryStore(tmp_path / "pv.db")
     tm = PersistentTaskManager(mem)
     ctrl = MagicMock()
@@ -118,32 +121,39 @@ def test_partial_voice_transcription_never_traps_tool_call_in_chat_only(tmp_path
 
     fake_sess = SimpleNamespace(send_tool_response=lambda **_kw: asyncio.sleep(0))
     asyncio.run(mgr._handle_tool_call(fake_sess, SimpleNamespace(id="c_part", name="click_at", args={"x": 500, "y": 500})))
-    ctrl.click.assert_called_once()
+    ctrl.click.assert_not_called()
+    ctrl.press_key.assert_not_called()
     mem.close()
 
 
-def test_step_cursor_resets_across_turns_and_blocks_screen_lock(tmp_path):
+def test_foreground_resets_across_turns_and_blocks_screen_lock(tmp_path):
     mem = MemoryStore(tmp_path / "lk.db")
     tm = PersistentTaskManager(mem)
     coord = GenerationCoordinator()
     mq = MutationQueue(coord)
     bridge = DesktopBridgeServer()
     native_desk = MagicMock()
-    native_desk.snapshot.return_value = _make_snap(locked=True)
+    native_desk.snapshot.return_value = _make_snap(locked=False)
     router = IntentRouter(bridge, coord, native_desktop=native_desk, allow_desktop_control=True)
     ctrl = MagicMock()
     ctrl.logical_bounds = (0, 0, 2880, 1800)
     ctrl.cursor_position = (100.0, 100.0)
     ex = DesktopActionExecutor(ctrl, None, coordinator=coord, mutation_queue=mq, router=router, bridge=bridge, task_manager=tm)
 
-    # Set stale step cursor from earlier turn, then move physical pointer far away
-    ex._step_cursor = (100.0, 100.0)
+    # Bind a real prior foreground observation, then start a fresh turn.
+    ex._require_input(coord.make_token(turn_id="previous"))
+    assert ex._input_surface is not None
     ctrl.cursor_position = (1800.0, 900.0)
     ex.set_turn_context("new_turn", ActionScope(ActionScopeKind.FULL_ASSISTANT, "move"))
+    assert ex._input_surface is None
     mv = ex.execute("move_mouse", {"x": 500, "y": 500}, token=coord.make_token(turn_id="new_turn"))
     assert mv["status"] == "dispatched"
 
-    # Screen lock blocks desktop mutations
+    # Lock after the positive control. Neither raw nor semantic input may proceed.
+    native_desk.snapshot.return_value = _make_snap(locked=True)
+    blocked = ex.execute("click_at", {"x": 500, "y": 500}, token=coord.make_token(turn_id="lk"))
+    assert blocked["status"] == "denied"
+    ctrl.click.assert_not_called()
     sw = ex.execute("switch_to_application", {"app": "Chrome"}, token=coord.make_token(turn_id="lk"))
     assert sw["status"] in ("unavailable", "denied", "failed")
     assert "locked" in sw.get("message", "").lower()

@@ -552,6 +552,7 @@ class MutationQueue:
 class ActionScopeKind(str, Enum):
     SWITCH_ONLY = "switch_only"
     BROWSER_TAB_ONLY = "browser_tab_only"
+    BROWSER_NAVIGATION = "browser_navigation"
     WORKSPACE_NAV = "workspace_nav"
     CREATE_WORKSPACE = "create_workspace"
     OPEN_APP = "open_app"
@@ -608,6 +609,9 @@ class ActionScope:
     target_site: str = ""
     workspace_number: Optional[int] = None
     turn_id: str = ""
+    navigation_url: Optional[str] = None
+    # The user said not to send, submit or press Enter for this instruction.
+    no_submit: bool = False
 
     def allows(self, tool_name: str, args: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
         args = args or {}
@@ -616,6 +620,18 @@ class ActionScope:
 
         if tool_name == "run_terminal_command":
             return False, "General terminal execution is disabled for model proposals."
+
+        if self.kind == ActionScopeKind.BROWSER_NAVIGATION:
+            # The executor always uses the locally bound URL, never model-supplied replacements.
+            from ubuntu_sky.browser_navigation import NAV_TOOLS
+            if tool_name in NAV_TOOLS or tool_name in ("desktop_query", "get_screen_info", "wait_seconds"):
+                return True, "ok"
+            return False, "Use only the bound navigation. Never type in or submit the user's current tab."
+
+        if tool_name == "read_clipboard" and self.kind in (
+            ActionScopeKind.CHAT_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.TASK_CONTROL
+        ):
+            return False, "No clipboard authorization."
 
         if tool_name in READ_ONLY_TOOLS:
             return True, "ok"
@@ -627,10 +643,10 @@ class ActionScope:
             return False, "Conversation turn has no desktop mutation scope."
 
         if self.kind == ActionScopeKind.TASK_CONTROL:
-            # Allow task control plus ordinary desktop tools so "continue" / "resume" can act
-            if tool_name == "run_terminal_command":
-                return False, "General terminal execution is disabled for model proposals."
-            return True, "ok"
+            if re.match(r"^(?:resume|continue)\b", self.trusted_text, re.I):
+                return True, "ok"
+            return (tool_name in ("task_control", "manage_task") and
+                    args.get("action") in ("pause", "cancel", "status", "forget")), "Task control only."
 
         if self.kind == ActionScopeKind.GUIDE_ONLY:
             if tool_name == "guide":

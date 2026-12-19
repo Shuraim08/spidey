@@ -5,15 +5,16 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote_plus, urlparse
 
 from google.genai import types
 
-from ubuntu_sky.desktop_backend import DesktopInput, ScreenCapture
+from ubuntu_sky.browser_navigation import NAV_TOOLS, open_target, search_url, web_url
+from ubuntu_sky.desktop_backend import DesktopInput, ForegroundChanged, ScreenCapture
 from ubuntu_sky.desktop_bridge import DesktopBridgeServer
 from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
 from ubuntu_sky.intent_router import IntentRouter
@@ -29,6 +30,9 @@ from ubuntu_sky.security import (
 from ubuntu_sky.task_manager import PersistentTaskManager
 
 log = logging.getLogger("spidey.tools")
+
+# Keys that commonly send a message or submit a form.
+SUBMIT_KEYS = frozenset({"enter", "return", "kp_enter", "keypad_enter"})
 
 DANGEROUS_TEXT_PATTERNS = [
     re.compile(r"\brm\s+-[a-z]*r[a-z]*f\b", re.IGNORECASE),
@@ -92,6 +96,7 @@ class DesktopActionExecutor:
         on_action: Optional[Callable[..., None]] = None,
         on_frame_refresh: Optional[Callable[[bytes], None]] = None,
         clipboard_read: Optional[Callable[[], str]] = None,
+        is_temporary: Optional[Callable[[], bool]] = None,
         clipboard_write: Optional[Callable[[str], None]] = None,
         screen_bounds: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
@@ -127,8 +132,10 @@ class DesktopActionExecutor:
         self._exec_lock = threading.Lock()
         self._active_scope: Optional[ActionScope] = None
         self._active_turn_id: str = "turn_0"
-        self._step_cursor: Optional[Tuple[int, int]] = None  # For user takeover detection
         self._local_only = False
+        self._input_surface = None
+        self._verified_by_turn: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.is_temporary: Callable[[], bool] = is_temporary or (lambda: False)
 
     @property
     def allow_desktop_control(self) -> bool:
@@ -155,7 +162,7 @@ class DesktopActionExecutor:
     def set_turn_context(self, turn_id: str, scope: Optional[ActionScope]) -> None:
         self._active_turn_id = turn_id
         self._active_scope = scope
-        self._step_cursor = None
+        self._input_surface = None
 
     def set_local_only(self, enabled: bool) -> None:
         self._local_only = bool(enabled)
@@ -205,6 +212,10 @@ class DesktopActionExecutor:
         ny: Optional[float] = None,
         advance_step: bool = False,
     ) -> None:
+        if status == "verified" and task_id and kind not in ("wait", "query", "checkpoint"):
+            self._verified_by_turn[(token.turn_id, task_id)] = {"summary": summary, "kind": kind}
+            if len(self._verified_by_turn) > 256:
+                self._verified_by_turn.pop(next(iter(self._verified_by_turn)))
         if self.task_manager is not None and kind not in ("wait", "query"):
             try:
                 self.task_manager.record_action_lifecycle(
@@ -289,21 +300,114 @@ class DesktopActionExecutor:
         )
         return True, rec.approval_id, "ok"
 
+    def _temporary(self) -> bool:
+        try:
+            return bool(self.is_temporary())
+        except Exception:
+            return False
+
+    def _submit_forbidden(self, scope: Optional[ActionScope], task_id: Optional[str]) -> bool:
+        if scope is not None and getattr(scope, "no_submit", False):
+            return True
+        if self.task_manager is not None:
+            task = self.task_manager.get_task(task_id) if task_id else self.task_manager.get_active_task()
+            if task is not None and task.app_context.get("no_submit"):
+                return True
+        return False
+
+    def _last_verified_outcome(self, task_id: str, turn_id: str) -> Optional[Dict[str, Any]]:
+        if self.task_manager is None:
+            return None
+        rec = self._verified_by_turn.get((turn_id, task_id))
+        return dict(rec) if rec else None
+
+    def _read_clipboard_text(self) -> str:
+        if self.clipboard_read is not None:
+            return str(self.clipboard_read())
+        import os
+        if os.environ.get("WAYLAND_DISPLAY"):
+            cmd = ["wl-paste", "--no-newline"]
+        elif shutil.which("xclip"):
+            cmd = ["xclip", "-selection", "clipboard", "-o"]
+        else:
+            cmd = ["xsel", "--clipboard", "--output"]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=2, check=True).stdout
+
+    def _paste(self, tok: CancelToken, task_id, step_index, scope, characters: Optional[int] = None) -> Dict[str, Any]:
+        ctrl = self._require_input(tok)
+        target = self._input_surface
+        self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="paste", summary="Paste", status="attempted")
+        ctrl.hotkey(["ctrl", "v"])
+        self._push_fresh_frame()
+        # Ctrl+V proves nothing about the destination. Report dispatch only and keep the
+        # foreground identity so the caller can verify the pasted text in a fresh frame.
+        res = {"status": "dispatched", "pasted": "dispatched",
+               "message": "Paste shortcut sent to the confirmed foreground window. Check the destination in a fresh observation before reporting success. Do not press Enter unless the user asked to send."}
+        if characters is not None:
+            res["characters"] = characters
+        if target is not None:
+            res["window"] = target[1]
+        if self._submit_forbidden(scope, task_id):
+            res["no_submit"] = True
+        self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="paste", summary="Paste", status="dispatched", result={"message": res["message"]})
+        return res
+
+    def _check_unlocked(self, token: CancelToken) -> None:
+        native = self.router.native_desktop
+        if native is not None:
+            try:
+                if callable(getattr(type(native), "session_locked", None)):
+                    locked = native.session_locked()
+                else:
+                    locked = native.snapshot().locked
+            except Exception as exc:
+                raise PermissionError("Unable to verify lock state.") from exc
+            if locked is not False:
+                raise PermissionError("Desktop locked or lock state unavailable.")
+        elif self.bridge.desktop_connected:
+            snap, err = self.router._fresh_snapshot(token)
+            if snap is None or snap.locked:
+                raise PermissionError(err or "Desktop locked.")
+        if token.is_cancelled() or self.cancel_event.is_set():
+            raise InterruptedError("Desktop input cancelled.")
+
+    def _surface(self, token: CancelToken):
+        if self.router.native_desktop is None and not self.bridge.desktop_connected:
+            return None
+        snap, err = self.router._fresh_snapshot(token)
+        if snap is None or snap.locked:
+            raise PermissionError(err or "Cannot verify desktop.")
+        win = snap.window_by_id(snap.focus) if snap.focus else None
+        if win is None:
+            raise ForegroundChanged("No confirmed foreground window.")
+        browser = any(k in ((win.app_id or "") + " " + win.wm_class).lower()
+                      for k in ("chrome", "chromium", "firefox"))
+        # Titles are used in-process as a fallback only. Never log the content.
+        active_tab = None
+        if browser and self.allow_browser_bridge and self.bridge.browser_connected:
+            active_tab = self.bridge.browser.focused_tab_key()
+        return snap.epoch, win.id, win.has_modal, active_tab, win.title if browser else None
+
     def _require_input(self, token: CancelToken) -> DesktopInput:
         if not self.allow_desktop_control:
             raise PermissionError("Desktop control is disabled by user consent settings.")
         if token.is_cancelled() or self.cancel_event.is_set():
             raise InterruptedError("Action interrupted by stop or superseded generation.")
-        if self.input_ctrl is None:
+        ctrl = self.input_ctrl
+        if ctrl is None:
             raise RuntimeError("The active desktop input controller is not connected.")
-        # Check for unexpected physical takeover within the same multi-step sequence.
-        if self._step_cursor is not None:
-            pos = getattr(self.input_ctrl, "cursor_position", None)
-            if isinstance(pos, tuple) and len(pos) == 2 and isinstance(pos[0], (int, float)) and isinstance(pos[1], (int, float)):
-                exp_x, exp_y = self._step_cursor
-                if abs(float(pos[0]) - float(exp_x)) > 300.0 or abs(float(pos[1]) - float(exp_y)) > 300.0:
-                    raise InterruptedError("Physical user pointer takeover detected.")
-        return self.input_ctrl
+        before = self._surface(token)
+        prior = self._input_surface
+        if prior is not None and before != prior:
+            raise ForegroundChanged("Foreground changed. Re-observe and reacquire the intended target.")
+        if callable(getattr(type(ctrl), "await_quiet", None)):
+            ctrl.await_quiet(token)
+        self._check_unlocked(token)
+        if before is not None and self._surface(token) != before:
+            raise ForegroundChanged("Focus changed during user activity. Refresh target.")
+        # A changed cursor position between steps is not cancellation or lost consent.
+        self._input_surface = before
+        return ctrl
 
     def _norm_to_logical(self, nx: float, ny: float) -> Tuple[float, float]:
         ctrl = self.input_ctrl
@@ -336,7 +440,7 @@ class DesktopActionExecutor:
                 return True
         if self.screen_cap is not None:
             frame = self.screen_cap.get_latest_frame()
-            if frame is not None and (time.monotonic() - getattr(frame, "captured_at", time.monotonic())) < 10.0:
+            if frame is not None and 0 <= time.monotonic() - getattr(frame, "timestamp", float("-inf")) < 10.0:
                 return True
         return False
 
@@ -419,7 +523,11 @@ class DesktopActionExecutor:
         if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "read_clipboard"):
             return self._execute_read_only(name, args, tok)
 
-        canonical_key = f"{name}:{payload_digest(args)}"
+        if name in NAV_TOOLS and effective_scope and effective_scope.kind == ActionScopeKind.BROWSER_NAVIGATION:
+            # A retry through a different tool must not create a second tab.
+            canonical_key = "bound-navigation"
+        else:
+            canonical_key = f"{name}:{payload_digest(args)}"
         cached = self.mutation_queue.get_cached_outcome(tok.turn_id, canonical_key)
         if cached is not None:
             cached["deduplicated"] = True
@@ -429,9 +537,18 @@ class DesktopActionExecutor:
             if tok.is_cancelled() or self.cancel_event.is_set():
                 return {"status": "interrupted", "message": "Stopped before lock dispatch.", "requestId": tok.request_id}
 
+            # Recheck after waiting for the serialized mutation slot.
+            cached = self.mutation_queue.get_cached_outcome(tok.turn_id, canonical_key)
+            if cached is not None:
+                return {**cached, "deduplicated": True}
+            if name in ("switch_to_application", "focus_window", "switch_window", "switch_to_tab",
+                        "return_previous", "switch_workspace", "open_application", "open_new_window"):
+                self._input_surface = None
             res = self._execute_locked(name, args, tok, task_id=task_id, step_index=step_index, effective_scope=effective_scope)
             res.setdefault("requestId", tok.request_id)
-            if res.get("status") in ("ok", "verified", "already_active", "outcome_unknown"):
+            if res.get("status") in ("ok", "verified", "already_active", "outcome_unknown") or (
+                name in NAV_TOOLS and res.get("status") in ("dispatched", "interrupted")
+            ):
                 self.mutation_queue.record_cached_outcome(tok.turn_id, canonical_key, res)
             return res
 
@@ -693,40 +810,9 @@ class DesktopActionExecutor:
                         if cands and hint in ("unique", "already_active", "ambiguous"):
                             res = self.router.activate_handle_verified(cands[0].id, expected_app_id=cands[0].app_id, token=tok)
 
-                # 2) Not open yet: visibly launch via GNOME Activities search when X11 input is ready, with gtk-launch fallback
-                if res is None and self.input_ctrl is not None and self.router.native_desktop is not None and args.get("workspace") is None:
-                    try:
-                        snap_before = self.router._fresh_snapshot(tok)[0]
-                        before_ids = {w.id for w in snap_before.windows} if snap_before else set()
-                        self.input_ctrl.click(24.0, 14.0, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
-                        time.sleep(0.42)
-                        self.input_ctrl.type_text(app_name, char_delay=sp["char_delay"], cancel_event=tok)
-                        time.sleep(0.35)
-                        # Dynamically locate GNOME Overview search result via AT-SPI2 before clicking
-                        from ubuntu_sky.atspi_helper import find_gnome_search_result
-                        res_pt = find_gnome_search_result(app_name)
-                        if res_pt is not None:
-                            self.input_ctrl.click(res_pt[0], res_pt[1], button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
-                        else:
-                            lx_res, ly_res = self._norm_to_logical(500.0, 195.0)
-                            self.input_ctrl.click(lx_res, ly_res, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
-                        deadline = time.monotonic() + 3.0
-                        while time.monotonic() < deadline:
-                            if tok.is_cancelled() or self.cancel_event.is_set():
-                                break
-                            time.sleep(0.25)
-                            snap_now = self.router._fresh_snapshot(tok)[0]
-                            if snap_now:
-                                new_wins = [w for w in snap_now.windows if w.id not in before_ids]
-                                if new_wins:
-                                    res = {"status": "verified", "operation": "launch_visible", "window": new_wins[0].id, "createdWindows": len(new_wins)}
-                                    break
-                        if res is None:
-                            self.input_ctrl.press_key("escape")
-                            time.sleep(0.15)
-                    except Exception:
-                        res = None
-
+                # 2) Not open yet: launch once through the desktop entry and verify a new
+                # window whose app ID matches. Never type the app name into whatever has focus,
+                # never click fixed screen coordinates, never accept an unrelated new window.
                 if res is None:
                     if self.bridge.desktop_connected or self.router.native_desktop is not None:
                         res = self.router.open_application(app_name, workspace_number=args.get("workspace"), token=tok)
@@ -805,20 +891,20 @@ class DesktopActionExecutor:
                         if query:
                             ctrl.hotkey(["ctrl", "shift", "a"])
                             time.sleep(0.35)
-                            ctrl.type_text(query, char_delay=sp["char_delay"], cancel_event=tok)
+                            self._require_input(tok).type_text(query, char_delay=sp["char_delay"], cancel_event=tok)
                             time.sleep(0.28)
-                            ctrl.press_key("enter")
+                            self._require_input(tok).press_key("enter")
                         else:
                             ctrl.hotkey(["ctrl", "tab"])
                         time.sleep(0.25)
                         self._push_fresh_frame()
                         snap_after = self.router._fresh_snapshot(tok)[0]
                         foc = snap_after.window_by_id(snap_after.focus) if (snap_after and snap_after.focus) else None
+                        # A mere post-switch title read does not prove the site or URL.
                         res = {
-                            "status": "verified",
+                            "status": "dispatched" if foc else "outcome_unknown",
                             "method": "native_visual_tab_switch",
-                            "query": query or "next_tab",
-                            "active_title": foc.title[:100] if foc else "",
+                            "message": "Check the intended tab in a fresh observation before claiming success.",
                         }
                     else:
                         res = sw
@@ -863,7 +949,6 @@ class DesktopActionExecutor:
                 lx, ly = self._norm_to_logical(x, y)
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move", summary=f"Move pointer to ({x:.0f}, {y:.0f})", status="attempted", nx=x, ny=y)
                 ok = ctrl.move_smooth(lx, ly, duration=sp["move_dur"], cancel_event=tok)
-                self._step_cursor = (lx, ly)
                 status = "dispatched" if ok else "interrupted"
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="move", summary=f"Move pointer to ({x:.0f}, {y:.0f})", status=status, nx=x, ny=y, result={"logical": [lx, ly]})
                 return {
@@ -909,7 +994,6 @@ class DesktopActionExecutor:
                 summary = f"{button.title()} click ({clicks}x) at ({x:.0f}, {y:.0f})"
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="click", summary=summary, status="attempted", nx=x, ny=y)
                 ctrl.click(lx, ly, button=button, clicks=clicks, move_duration=sp["click_dur"], cancel_event=tok)
-                self._step_cursor = (lx, ly)
                 self._push_fresh_frame()
                 res = {
                     "status": "dispatched",
@@ -931,7 +1015,6 @@ class DesktopActionExecutor:
                 summary = f"Drag ({sx:.0f},{sy:.0f}) -> ({ex:.0f},{ey:.0f})"
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="drag", summary=summary, status="attempted", nx=ex, ny=ey)
                 ctrl.drag(lsx, lsy, lex, ley, button=button, cancel_event=tok)
-                self._step_cursor = (lex, ley)
                 self._push_fresh_frame()
                 res = {"status": "dispatched", "message": "Drag was dispatched; target state is not verified."}
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="drag", summary=summary, status="dispatched", result=res, nx=ex, ny=ey)
@@ -946,7 +1029,6 @@ class DesktopActionExecutor:
                 summary = f"Scroll ({dx:.0f}, {dy:.0f}) at ({x:.0f}, {y:.0f})"
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="scroll", summary=summary, status="attempted", nx=x, ny=y)
                 ctrl.scroll(dx=dx, dy=dy, x=lx, y=ly, cancel_event=tok)
-                self._step_cursor = (lx, ly)
                 self._push_fresh_frame()
                 res = {"status": "dispatched", "message": "Scroll was dispatched; resulting page state is not verified."}
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="scroll", summary=summary, status="dispatched", result=res, nx=x, ny=y)
@@ -984,23 +1066,34 @@ class DesktopActionExecutor:
                     if not ok_cons:
                         return {"status": "denied", "message": f"Approval invalid: {cons_msg}"}
 
+                enter_withheld = False
+                if press_enter and self._submit_forbidden(effective_scope, task_id):
+                    press_enter, enter_withheld = False, True
                 ctrl = self._require_input(tok)
-                preview = text if len(text) <= 40 else text[:37] + "..."
+                # Typed text can be private. Log only its length.
+                preview = f"{len(text)} characters"
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="type", summary=f"Type: {preview}", status="attempted")
                 typed = ctrl.type_text(text, char_delay=sp["char_delay"], cancel_event=tok)
-                if press_enter and not tok.is_cancelled() and not self.cancel_event.is_set():
-                    ctrl.press_key("enter")
+                if press_enter:
+                    if typed != len(text):
+                        return {"status": "outcome_unknown", "message": "Incomplete text. Enter withheld."}
+                    self._require_input(tok).press_key("enter")
                 self._push_fresh_frame()
                 res = {
                     "status": "dispatched",
                     "characters_typed": typed,
                     "message": "Text input was dispatched; target contents are not verified.",
                 }
+                if enter_withheld:
+                    res["enter_withheld"] = True
+                    res["message"] += " Enter was NOT pressed because the user said not to send or submit."
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="type", summary=f"Type: {preview}", status="dispatched", result=res)
                 return res
 
             if name == "press_key":
                 key = str(args["key"]).strip().lower()
+                if key in SUBMIT_KEYS and self._submit_forbidden(effective_scope, task_id):
+                    return {"status": "denied", "message": "The user said not to send or submit. Enter was not pressed."}
                 ctrl = self._require_input(tok)
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="attempted")
                 ctrl.press_key(key)
@@ -1013,6 +1106,8 @@ class DesktopActionExecutor:
                 keys = [str(k).strip().lower() for k in args.get("keys", [])]
                 if not keys:
                     return {"status": "error", "message": "keys list cannot be empty."}
+                if any(k in SUBMIT_KEYS for k in keys) and self._submit_forbidden(effective_scope, task_id):
+                    return {"status": "denied", "message": "The user said not to send or submit. No Enter shortcut was pressed."}
                 if tuple(keys) in CREATION_SHORTCUTS and effective_scope and effective_scope.kind in (ActionScopeKind.SWITCH_ONLY, ActionScopeKind.BROWSER_TAB_ONLY):
                     return {"status": "denied", "message": "Shortcut could create a window/tab during a switch-only turn."}
                 if tuple(keys) in DANGEROUS_SHORTCUTS or args.get("requires_confirmation"):
@@ -1055,155 +1150,75 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="shortcut", summary=f"Shortcut: {' + '.join(keys)}", status="dispatched", result=res)
                 return res
 
-            if name == "open_url":
-                url = str(args["url"]).strip()
-                parsed = urlparse(url)
-                if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                    return {"status": "error", "message": "Only http:// and https:// URLs are allowed."}
-                if not self.allow_desktop_control:
-                    return {"status": "denied", "message": "Desktop control is disabled."}
-                # Prefer visible browser tab opening when Chrome/browser is already open
-                if self.router is not None:
-                    snap = self.router._fresh_snapshot(tok)[0]
-                    has_browser = bool(
-                        snap and any(
-                            any(b in ((w.app_id or "") + " " + w.wm_class).lower() for b in ("chrome", "chromium", "firefox"))
-                            for w in snap.windows
-                        )
-                    )
-                    if has_browser:
-                        return self._execute_locked(
-                            "open_browser_tab",
-                            {"url": url},
-                            tok,
-                            task_id=task_id,
-                            step_index=step_index,
-                            effective_scope=effective_scope,
-                        )
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="url", summary=f"Open URL: {parsed.hostname}", status="attempted", target_ref=url)
-                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                time.sleep(0.7)
-                self._push_fresh_frame()
-                res = {"status": "dispatched", "url": url}
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="url", summary=f"Open URL: {parsed.hostname}", status="dispatched", target_ref=url, result=res)
-                return res
-
-            if name == "search_web":
-                query = str(args.get("query", "")).strip()
-                if not query:
-                    return {"status": "error", "message": "Search query cannot be empty."}
-                engine = str(args.get("engine", "google")).strip().lower()
-                engine_urls = {
-                    "google": "https://www.google.com/search?q=",
-                    "bing": "https://www.bing.com/search?q=",
-                    "duckduckgo": "https://duckduckgo.com/?q=",
-                }
-                url = engine_urls.get(engine, engine_urls["google"]) + quote_plus(query)
-                if self.router is not None:
-                    snap = self.router._fresh_snapshot(tok)[0] if hasattr(self.router, "_fresh_snapshot") else None
-                    has_browser = bool(
-                        snap and any(
-                            any(b in ((w.app_id or "") + " " + w.wm_class).lower() for b in ("chrome", "chromium", "firefox"))
-                            for w in snap.windows
-                        )
-                    )
-                    if has_browser:
-                        return self._execute_locked(
-                            "open_browser_tab",
-                            {"url": url},
-                            tok,
-                            task_id=task_id,
-                            step_index=step_index,
-                            effective_scope=effective_scope,
-                        )
-                return self._execute_locked(
-                    "open_url",
-                    {"url": url},
-                    tok,
-                    task_id=task_id,
-                    step_index=step_index,
-                    effective_scope=effective_scope,
-                )
-
-            if name == "open_browser_tab":
-                url = str(args.get("url", "")).strip()
-                if url:
-                    parsed = urlparse(url)
-                    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                        return {"status": "error", "message": "Only http:// and https:// URLs are allowed."}
-                if self.router is not None:
-                    snap = self.router._fresh_snapshot(tok)[0] if hasattr(self.router, "_fresh_snapshot") else None
-                    if snap is not None:
-                        focused = snap.window_by_id(snap.focus) if snap.focus else None
-                        is_browser = bool(focused and any(b in ((focused.app_id or "") + " " + focused.wm_class).lower() for b in ("chrome", "chromium", "firefox")))
-                        if not is_browser:
-                            sw = self.router.switch_to_application(app_query="chrome", turn_id=tok.turn_id, token=tok)
-                            if sw.get("status") not in ("verified", "already_active"):
-                                if url:
-                                    return self._execute_locked("open_url", {"url": url}, tok, task_id=task_id, step_index=step_index, effective_scope=effective_scope)
-                                return sw
-                ctrl = self._require_input(tok)
-                from ubuntu_sky.atspi_helper import find_chrome_address_bar, find_chrome_new_tab_button
-
-                plus_pt = find_chrome_new_tab_button()
-                if plus_pt is not None:
-                    ctrl.click(plus_pt[0], plus_pt[1], button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
+            if name in NAV_TOOLS:
+                if effective_scope and effective_scope.kind == ActionScopeKind.BROWSER_NAVIGATION:
+                    destination = effective_scope.navigation_url
+                    if destination is None:
+                        return {"status": "denied", "message": "Missing authorized target."}
+                elif name == "search_web":
+                    destination = search_url(str(args.get("engine", "google")).strip().lower(),
+                                             str(args.get("query", "")))
                 else:
-                    ctrl.hotkey(["ctrl", "t"])
-                time.sleep(0.35)
-                if url:
-                    # Dynamically locate Chrome address bar via AT-SPI2, or fall back to xwininfo geometry
-                    bar_clicked = False
-                    bar_pt = find_chrome_address_bar()
-                    if bar_pt is not None:
-                        ctrl.click(bar_pt[0], bar_pt[1], button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
-                        bar_clicked = True
-                    elif self.router is not None and self.router.native_desktop is not None:
-                        try:
-                            snap = self.router._fresh_snapshot(tok)[0]
-                            if snap and snap.focus:
-                                out = subprocess.check_output(["xwininfo", "-id", str(snap.focus)], text=True, timeout=1.5)
-                                vals = {}
-                                for line in out.splitlines():
-                                    line = line.strip()
-                                    for k in ("Absolute upper-left X:", "Absolute upper-left Y:", "Width:"):
-                                        if line.startswith(k):
-                                            vals[k] = int(line.split(":", 1)[1].strip())
-                                if len(vals) == 3:
-                                    bx = vals["Absolute upper-left X:"] + vals["Width:"] * 0.45
-                                    by = vals["Absolute upper-left Y:"] + 82.0
-                                    ctrl.click(bx, by, button="left", clicks=1, move_duration=sp["move_dur"], cancel_event=tok)
-                                    bar_clicked = True
-                        except Exception:
-                            bar_clicked = False
-                    if not bar_clicked:
-                        ctrl.hotkey(["ctrl", "l"])
-                    time.sleep(0.1)
-                    ctrl.type_text(url, char_delay=sp["char_delay"], cancel_event=tok)
-                    time.sleep(0.08)
-                    ctrl.press_key("enter")
-                self._push_fresh_frame()
-                return {"status": "ok", "new_tab": True, "url": url or None, "clicked_new_tab": plus_pt is not None}
+                    destination = str(args.get("url", "")).strip()
+                    if destination or name != "open_browser_tab":
+                        destination = web_url(destination)
+
+                def ensure_ready():
+                    if not self.allow_desktop_control or tok.is_cancelled() or self.cancel_event.is_set():
+                        raise InterruptedError("Navigation cancelled before dispatch.")
+                    if self.router.native_desktop is None and not self.bridge.desktop_connected:
+                        raise PermissionError("Cannot verify the desktop lock before opening the address.")
+                    self._check_unlocked(tok)
+
+                res = open_target(self.bridge, self.allow_browser_bridge, destination, tok, ensure_ready)
+                if tok.is_cancelled() or self.cancel_event.is_set():
+                    return {"status": "interrupted", "message": "Stopped. Check existing tabs before retrying."}
+                summary = {"url_loaded": "Background address loaded",
+                           "tab_created": "Background tab created"}.get(res.get("effect"), "Browser request")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index,
+                                     kind="url", summary=summary, status=res["status"], result=res)
+                return res
 
             if name in ("copy_selected_text", "copy_to_clipboard"):
                 ctrl = self._require_input(tok)
-                ctrl.hotkey(["ctrl", "c"])
-                time.sleep(0.15)
                 try:
-                    text = (
-                        self.clipboard_read()
-                        if self.clipboard_read is not None
-                        else subprocess.run(
-                            ["wl-paste", "--no-newline"],
-                            capture_output=True,
-                            text=True,
-                            timeout=2,
-                            check=True,
-                        ).stdout
-                    )
-                except Exception as exc:
-                    return {"status": "outcome_unknown", "message": f"Copy shortcut sent, but clipboard read failed: {exc}"}
-                return {"status": "verified", "text": text}
+                    before = self._read_clipboard_text()
+                except Exception:
+                    before = None
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="copy", summary="Copy selection", status="attempted")
+                ctrl.hotkey(["ctrl", "c"])
+                after = None
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline:
+                    if tok.is_cancelled() or self.cancel_event.is_set():
+                        return {"status": "interrupted", "message": "Copy interrupted."}
+                    time.sleep(0.1)
+                    try:
+                        after = self._read_clipboard_text()
+                    except Exception as exc:
+                        res = {"status": "outcome_unknown", "message": f"Copy shortcut sent, but the clipboard could not be read: {exc}"}
+                        self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="copy", summary="Copy selection", status="outcome_unknown", result={"message": res["message"]})
+                        return res
+                    if after and (before is None or after != before):
+                        break
+                # Evidence: the clipboard now holds new, nonempty text. An unchanged clipboard
+                # may mean nothing was selected, so it is never reported as a verified copy.
+                if after and before is not None and after != before:
+                    res = {"status": "verified", "text": after, "characters": len(after),
+                           "message": "Clipboard changed to the copied text."}
+                    life = "verified"
+                elif after and before is None:
+                    res = {"status": "outcome_unknown", "text": after, "characters": len(after),
+                           "message": "Clipboard has text, but its earlier contents were unknown. Confirm the source selection."}
+                    life = "outcome_unknown"
+                else:
+                    res = {"status": "outcome_unknown", "characters": len(after or ""),
+                           "message": "Clipboard did not change. Nothing may have been selected; check the selection before copying again."}
+                    life = "outcome_unknown"
+                # Never store clipboard text in the task log.
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="copy", summary="Copy selection",
+                                     status=life, result={"message": res["message"], "characters": res.get("characters", 0)})
+                return res
 
             if name == "write_clipboard":
                 text = str(args.get("text", ""))
@@ -1211,8 +1226,14 @@ class DesktopActionExecutor:
                     if self.clipboard_write is not None:
                         self.clipboard_write(text)
                     else:
+                        if os.environ.get("WAYLAND_DISPLAY"):
+                            cmd = ["wl-copy"]
+                        elif shutil.which("xclip"):
+                            cmd = ["xclip", "-selection", "clipboard", "-i"]
+                        else:
+                            cmd = ["xsel", "--clipboard", "--input"]
                         subprocess.run(
-                            ["wl-copy"],
+                            cmd,
                             input=text,
                             text=True,
                             capture_output=True,
@@ -1222,16 +1243,11 @@ class DesktopActionExecutor:
                 except Exception as exc:
                     return {"status": "error", "message": f"Could not write to the system clipboard: {exc}"}
                 if bool(args.get("paste", False)):
-                    ctrl = self._require_input(tok)
-                    ctrl.hotkey(["ctrl", "v"])
-                    self._push_fresh_frame()
-                return {"status": "verified", "characters": len(text)}
+                    return self._paste(tok, task_id, step_index, effective_scope, characters=len(text))
+                return {"status": "verified", "characters": len(text), "message": "Clipboard written. Nothing pasted."}
 
             if name == "paste_from_clipboard":
-                ctrl = self._require_input(tok)
-                ctrl.hotkey(["ctrl", "v"])
-                self._push_fresh_frame()
-                return {"status": "verified", "pasted": True}
+                return self._paste(tok, task_id, step_index, effective_scope)
 
             if name == "wait_seconds":
                 secs = max(0.1, min(10.0, float(args.get("seconds", 1.0))))
@@ -1248,27 +1264,40 @@ class DesktopActionExecutor:
                     return {"status": "error", "message": "Persistent task manager is not configured."}
                 action = str(args.get("action", "status")).strip().lower()
                 if action == "create":
+                    ctx = dict(args.get("app_context") or {})
+                    ctx.pop("temporary", None)
+                    if effective_scope is not None and getattr(effective_scope, "no_submit", False):
+                        ctx["no_submit"] = True
                     rec = self.task_manager.create_task(
                         original_instruction=str(args.get("instruction", args.get("objective", "Desktop task"))),
                         objective=str(args.get("objective", "")),
                         plan=list(args.get("plan") or []),
-                        app_context=dict(args.get("app_context") or {}),
+                        app_context=ctx,
                         status="executing",
+                        temporary=self._temporary(),
                     )
                     return {"status": "ok", "task_id": rec.task_id, "objective": rec.objective, "plan": rec.plan}
                 if action == "advance_step":
-                    # Strictly bind to explicit or current active task ID; only mark verified when local postcondition is confirmed
+                    # The model's claim is not evidence. A step advances only when this turn
+                    # produced a locally verified tool result for the same task.
+                    bound = args.get("task_id") or task_id
+                    cur = self.task_manager.get_task(bound) if bound else self.task_manager.get_active_task()
+                    if not cur:
+                        return {"status": "none", "message": "No active task."}
+                    evidence = self._last_verified_outcome(cur.task_id, tok.turn_id)
                     rec = self.task_manager.record_action_checkpoint(
                         str(args.get("completed_step", "step completed")),
-                        task_id=args.get("task_id") or task_id,
-                        verification=str(args.get("verification", "")),
-                        advance_step=True,
-                        verified=True,
+                        task_id=cur.task_id,
+                        verification=(evidence or {}).get("summary", ""),
+                        advance_step=evidence is not None,
+                        verified=evidence is not None,
                         request_id=tok.request_id,
                     )
-                    if not rec:
-                        return {"status": "none", "message": "No active task."}
-                    return {"status": "ok", "task_status": rec.status, "pending_steps": rec.pending_steps}
+                    if evidence is None:
+                        return {"status": "outcome_unknown", "task_status": cur.status, "pending_steps": cur.pending_steps,
+                                "message": "No verified tool result supports this step. It was not marked complete. Observe and verify first."}
+                    return {"status": "ok", "task_status": rec.status, "pending_steps": rec.pending_steps,
+                            "evidence": evidence.get("summary", "")}
                 if action == "pause":
                     rec = self.task_manager.pause_active_task(str(args.get("reason", "paused_by_user")), task_id=args.get("task_id") or task_id)
                     return {"status": "ok" if rec else "none", "task_status": rec.status if rec else None}
@@ -1372,6 +1401,10 @@ class DesktopActionExecutor:
                 return res
 
             return {"status": "error", "message": f"Unknown tool: {name}"}
+        except ForegroundChanged as exc:
+            self._push_fresh_frame()
+            return {"status": "needs_replan", "message": str(exc),
+                    "instruction": "Keep the task. Reacquire the intended target. Never replay a blind click or Enter."}
         except InterruptedError as exc:
             self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind=name, summary=f"Interrupted {name}", status="interrupted", result={"message": str(exc)})
             return {"status": "interrupted", "message": str(exc)}
@@ -1662,19 +1695,19 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="open_browser_tab",
-            description="Create a new browser tab using native browser keyboard control, optionally navigate to an http/https URL.",
+            description="Open a new tab, optionally with a full web URL. Prefer this over mouse input. Do not retry unverified creation.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {"url": {"type": "STRING"}}},
         ),
         types.FunctionDeclaration(
             name="search_web",
-            description="Search the web and open results directly. Use Google by default.",
+            description="Open a search URL once without keyboard input. Use engine youtube for YouTube searches.",
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
                 "properties": {
                     "query": {"type": "STRING"},
-                    "engine": {"type": "STRING", "description": "google, bing, or duckduckgo"},
+                    "engine": {"type": "STRING", "description": "google, bing, duckduckgo, or youtube"},
                 },
                 "required": ["query"],
             },

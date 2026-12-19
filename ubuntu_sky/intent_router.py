@@ -58,7 +58,30 @@ def _extract_site_hint(lower_clean: str) -> Tuple[str, str]:
     return "", ""
 
 
+_NO_SUBMIT_RE = re.compile(
+    r"\b(?:do not|don't|dont|never|without|no need to|should not|shouldn't|must not|mustn't)\s+"
+    r"(?:(?:press(?:ing)?|hit(?:ting)?)\s+(?:enter|return)|send(?:ing)?|submit(?:ting)?|post(?:ing)?)\b"
+    r"|\b(?:send|submit|enter|post)\s+(?:mat|nahi|nahin|na)\b"
+    r"|\bmat\s+(?:bhejo|bhejna|bhejiye|send|submit)\b"
+    r"|\b(?:just|only)\s+paste\b|\bpaste\s+only\b",
+    re.I,
+)
+
+
+def forbids_submit(text: str) -> bool:
+    """True when the user explicitly said not to send/submit what is typed or pasted."""
+    return bool(_NO_SUBMIT_RE.search(text or ""))
+
+
 def derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
+    scope = _derive_action_scope(text, turn_id)
+    if forbids_submit(text) and not scope.no_submit:
+        from dataclasses import replace as _replace
+        scope = _replace(scope, no_submit=True)
+    return scope
+
+
+def _derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
     """Derives an immutable ActionScope from final trusted user input before routing or Gemini proposals."""
     clean = _strip_wake_word(text)
     lower = " ".join(clean.lower().split())
@@ -117,8 +140,20 @@ def derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
         r"(?:open|create|launch|opening|creating)\s+(?:a\s+)?new\s+(?:window|tab)\b",
         effective,
     )
+    if negated_new_window and not re.search(r"\b(?:switch|focus|return|existing)\b", effective):
+        return ActionScope(kind=ActionScopeKind.CHAT_ONLY, trusted_text=clean, turn_id=turn_id)
     if explicit_new_window and not negated_new_window:
         return ActionScope(kind=ActionScopeKind.OPEN_NEW_WINDOW, trusted_text=clean, target_app=app, workspace_number=ws_num, turn_id=turn_id)
+
+    # A new tab and an existing tab require opposite creation permissions.
+    from ubuntu_sky.browser_navigation import direct_navigation
+    try:
+        destination = direct_navigation(clean, _CHROME_SITE_MAP)
+    except ValueError:
+        return ActionScope(kind=ActionScopeKind.CHAT_ONLY, trusted_text=clean, turn_id=turn_id)
+    if destination is not None:
+        return ActionScope(kind=ActionScopeKind.BROWSER_NAVIGATION, trusted_text=clean,
+                           target_site=site_host, turn_id=turn_id, navigation_url=destination)
 
     # Browser tab switching: e.g. "switch back to ChatGPT", "go to the ChatGPT tab"
     if site_host and re.search(r"\b(?:switch|back|return|focus|go to|show|tab|conversation|talking)\b", effective) and not re.search(r"\b(?:click|type|write|ask|submit|send|download)\b", effective):

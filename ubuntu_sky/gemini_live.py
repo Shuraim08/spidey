@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import re
 import shutil
 import threading
 import time
@@ -16,13 +17,14 @@ from google.genai import types
 
 from ubuntu_sky.audio_dsp import VadFrameResult
 from ubuntu_sky.audio_io import AudioPlayback, MicrophoneCapture
+from ubuntu_sky.browser_navigation import NAV_TOOLS
 from ubuntu_sky.config import SkyConfig
 from ubuntu_sky.context_manager import ContextManager
 from ubuntu_sky.conversation_manager import ConversationTurnManager, TurnIntent
 from ubuntu_sky.desktop_backend import ScreenCapture
 from ubuntu_sky.desktop_tools import DesktopActionExecutor, build_tool_declarations
 from ubuntu_sky.intent_router import derive_action_scope
-from ubuntu_sky.security import ActionScope, ActionScopeKind, CancelToken, GenerationCoordinator, MutationQueue
+from ubuntu_sky.security import ActionScopeKind, CancelToken, GenerationCoordinator, MutationQueue
 from ubuntu_sky.task_manager import PersistentTaskManager
 
 log = logging.getLogger("spidey.live")
@@ -48,10 +50,13 @@ Desktop, Workspace, Browser & Task Rules:
 - You are an active desktop-operating assistant. Use the authorized tools to open applications and URLs, navigate websites, search, click, type, scroll, copy, paste, switch windows/tabs, and complete multi-step tasks.
 - Screen frames are available only while the user has explicitly enabled screen sharing. Mouse and keyboard control are available only while desktop control is authorized. Use the active backend and capability status supplied below; never assume a particular display server or claim a capability that is unavailable. Window/workspace awareness comes from the active desktop backend (X11 EWMH or GNOME Shell bridge when connected); Chrome tab awareness is optional and available only while its bridge is connected. Clipboard reads are scoped to explicit user-requested operations. Persistent tasks support multi-step continuity.
 - Accessibility metadata is not required for visual operation. If a target is not exposed semantically, use a current shared screen frame and authorized coordinate/keyboard tools. If screen sharing or input permission is unavailable, state that actual permission/status instead of inventing an accessibility limitation.
-- Prefer visible, natural desktop interaction (`move_mouse`, `click_at`, `type_text`, `scroll_at`, `press_shortcut`) when operating on open windows, links, forms, and browser tabs so the user can see actions happen smoothly, while using `desktop_query`, `switch_to_application`, `switch_workspace`, and `open_application` for reliable window/workspace verification and focus management.
+- Open a URL, new tab or search in a single tool call. Use open_browser_tab, open_url or search_web(engine="youtube", query=...) directly. Do not first focus Chrome, click, type, or simulate keyboard shortcuts. The user may be working in an unrelated tab. Preserve that tab and its focus.
+- On needs_replan keep the task, observe fresh state and reacquire its intended target without typing into an unrelated field. If a foreground target is ambiguous, ask for clarification. Ordinary pointer movement and typing do not mean STOP.
+- Copy is verified only when the clipboard actually changed. Paste and typing are only dispatched: look at a fresh frame of the destination before saying it worked. If the user said not to send or submit, never press Enter or a send button; Enter will be refused. Advance a task step only after a verified tool result in this turn.
+- Wait for tool evidence before announcing success. Report only a verified effect. url_loaded means the requested address loaded, not that results or a video were seen. tab_created means a new tab exists. For dispatched or outcome_unknown tell the user the result is unconfirmed. Never repeat creation, use a GUI fallback, or mark the task complete on uncertainty.
 - Use raw mouse, keyboard, and clipboard tools for interactions that semantic tools cannot perform.
 - Low-level input results marked `dispatched` mean only that the event was sent, not that the requested UI change succeeded. Inspect a fresh screen frame or semantic desktop state after acting; never claim completion until the requested result is visibly or semantically confirmed.
-- Do not tell the user to perform an ordinary supported action manually. Attempt the appropriate tool first, report the real result, and retry with native visual control if a bridge or shortcut fails.
+- Do not tell the user to perform an ordinary supported action manually. Attempt the appropriate tool first, report the real result, and never repeat a possibly dispatched action.
 - For "switch" / "go back" requests, use existing-window or existing-tab tools only: never silently launch an app, open a URL, or create a duplicate.
 - For "open", "launch", "navigate", "search", "click", "type", "scroll", "download", "copy", or "paste" requests, use the matching desktop tool directly.
 - Existing-tab switching uses `browser_query` and `switch_to_tab`. If the Chrome bridge is unavailable, first focus the existing Chrome window through GNOME, then use its visible tab strip or Ctrl+Shift+A Search Tabs to select the requested existing tab. Ctrl+Shift+A only opens tab search; it does not switch tabs. Type only the requested target into tab search, select the matching existing result, then verify the active Chrome title or visible page before reporting success. Do not click a website shortcut or open a URL, tab, or window to satisfy a switch request. If the screen is not shared, report that constraint and do not claim an attempt.
@@ -156,6 +161,12 @@ class GeminiLiveSessionManager:
         self._last_frame_hash: Optional[str] = None
         self._last_frame_sent_at: float = 0.0
         self._local_speech_active = False
+        self._voice_destination = None
+        self._confirmed_destination = None
+        # Only the Live loop writes these. Track admission before waiting on VAD
+        # so a cancelled or replayed provider call cannot mutate the desktop.
+        self._admitted_calls: dict[tuple[int, str], CancelToken] = {}
+        self._cancelled_calls: dict[tuple[int, str], None] = {}
         self._last_confirmed_barge_at = 0.0
         self._suppress_model_audio_until = 0.0
         self._suppressed_cancel_gen = -1
@@ -264,34 +275,56 @@ class GeminiLiveSessionManager:
         if analysis.intent == TurnIntent.PAUSE_TASK and self.task_manager is not None:
             self.task_manager.pause_active_task("paused_by_user")
             self.speaker.flush()
-            self.coordinator.begin_user_turn(clear_stop=False)
+            turn = self.coordinator.begin_user_turn(clear_stop=False)
+            self.executor.set_turn_context(turn, derive_action_scope(clean, turn_id=turn))
+            self.mutation_queue.cancel_and_drain("paused_by_user")
         elif analysis.intent == TurnIntent.FORGET_TASK and self.task_manager is not None:
             self.task_manager.forget_active_task()
-            self.coordinator.begin_user_turn(clear_stop=False)
+            turn = self.coordinator.begin_user_turn(clear_stop=False)
+            self.executor.set_turn_context(turn, derive_action_scope(clean, turn_id=turn))
+            self.mutation_queue.cancel_and_drain("forgotten_by_user")
         else:
             effective = analysis.effective_clause or clean
             turn_id = self.coordinator.begin_user_turn(clear_stop=False)
             scope = derive_action_scope(effective, turn_id=turn_id)
             self.executor.set_turn_context(turn_id, scope)
-            # Only explicit actionable commands or task resume clear audio/executor stop for this NEW generation;
-            # delayed pre-stop tokens still fail because they captured an earlier cancel_gen!
-            if scope.kind not in (ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY):
-                # Do not silently resume paused task unless explicitly asked; allow new command under new turn_id
-                if not self.coordinator.stopped or scope.kind in (
-                    ActionScopeKind.SWITCH_ONLY,
-                    ActionScopeKind.BROWSER_TAB_ONLY,
-                    ActionScopeKind.WORKSPACE_NAV,
-                    ActionScopeKind.CREATE_WORKSPACE,
-                    ActionScopeKind.OPEN_APP,
-                    ActionScopeKind.OPEN_NEW_WINDOW,
-                    ActionScopeKind.GUIDE_ONLY,
-                    ActionScopeKind.TASK_CONTROL,
-                    ActionScopeKind.FULL_ASSISTANT,
-                ):
-                    self.coordinator.clear_stop_explicit()
-                    self.executor.cancel_event.clear()
-                    self._suppress_model_audio_until = 0.0
-                    self.coordinator.clear_audio_suppression_for_new_turn()
+            # A fresh instruction must not invalidate work already admitted. Only
+            # a deliberate, typed action or resume may re-arm a stopped controller.
+            explicit = re.match(
+                r"^(?:(?:hey )?spidey[, ]+)?(?:please )?(?:resume|continue|press|open|switch|"
+                r"click|move|type|visit|search|find|navigate|launch|scroll|paste)\b", clean, re.I)
+            if self.coordinator.stopped and explicit and scope.kind not in (
+                ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY
+            ):
+                self.resume_after_stop()
+            if not self.coordinator.stopped:
+                self._suppress_model_audio_until = 0.0
+                self.coordinator.clear_audio_suppression_for_new_turn()
+
+            # Complete typed requests do not depend on the model proposing a tool.
+            if scope.kind == ActionScopeKind.BROWSER_NAVIGATION and not self.config.local_only_mode:
+                token = self.coordinator.make_token(turn_id=turn_id, timeout_sec=15.0)
+                future = self.executor.execute_async(
+                    "open_browser_tab", {"url": scope.navigation_url}, scope=scope, token=token)
+
+                def report_navigation(done):
+                    if token.is_cancelled():
+                        return
+                    try:
+                        result = done.result()
+                        message = {
+                            "url_loaded": "Chrome reports the requested address loaded in a background tab.",
+                            "tab_created": "A new background tab was created.",
+                        }.get(result.get("effect")) if result.get("status") == "verified" else None
+                        if not message:
+                            message = ("Browser request sent. I could not confirm the page."
+                                       if result.get("status") in ("dispatched", "outcome_unknown")
+                                       else "Navigation was not confirmed. " + result.get("message", ""))
+                    except Exception:
+                        message = "I could not confirm the browser request."
+                    self._emit_transcript("spidey", message)
+                future.add_done_callback(report_navigation)
+                return
 
         if not self._loop or not self._text_queue or self.config.local_only_mode:
             return
@@ -321,6 +354,8 @@ class GeminiLiveSessionManager:
         # Race fix (Section 07): reset per-utterance hypothesis state ON SPEECH ONSET BEFORE evaluating barge_in_confirmed,
         # because audio_dsp.py intentionally emits speech_started and barge_in_confirmed on the same frame during overlap!
         if res.speech_started:
+            self._voice_destination = None
+            self._confirmed_destination = None
             self._current_user_utterance = ""
             self._current_turn_is_backchannel = False
             self.conversation_manager.reset_utterance()
@@ -347,10 +382,8 @@ class GeminiLiveSessionManager:
                 "client_vad_interruption",
                 f"Confirmed sustained barge-in (frame_rms={res.frame_rms:.4f}, floor={res.noise_floor_rms:.4f}); audio flushed, desktop tasks preserved",
             )
-            # Only flush speaker audio and pause task metadata on voice barge-in; never cancel active desktop execution without explicit stop
+            # Interrupt speech playback only. Task control requires an explicit instruction.
             self.speaker.flush()
-            if self.task_manager is not None:
-                self.task_manager.pause_active_task("voice_barge_in")
             if self.context_manager is not None:
                 self.context_manager.finalize_assistant_turn(interrupted=True)
             self._emit_status("listening", "Listening")
@@ -360,15 +393,10 @@ class GeminiLiveSessionManager:
         if not self._connected or self._stop_requested.is_set() or not self._loop or not self._audio_queue:
             return
 
-        if res.speech_started and not res.barge_in_confirmed:
-            self._suppress_model_audio_until = 0.0
+        if res.speech_started and not self.coordinator.stopped:
+            if not res.barge_in_confirmed:
+                self._suppress_model_audio_until = 0.0
             self.coordinator.clear_audio_suppression_for_new_turn()
-            self.executor.cancel_event.clear()
-            self.coordinator.clear_stop_explicit()
-        elif res.speech_started and res.barge_in_confirmed:
-            self.coordinator.clear_audio_suppression_for_new_turn()
-            self.executor.cancel_event.clear()
-            self.coordinator.clear_stop_explicit()
 
         if res.speech_started and use_client_vad:
             with self._framing_lock:
@@ -513,7 +541,8 @@ class GeminiLiveSessionManager:
             self.on_error(message)
 
     def _runtime_capability_summary(self) -> str:
-        input_available = bool(self.executor.allow_desktop_control and self.executor.input_ctrl is not None)
+        input_available = bool(self.executor.allow_desktop_control and self.executor.input_ctrl is not None
+                               and not self.coordinator.stopped and not self.executor.cancel_event.is_set())
         screen_active = bool(self._screen_streaming_enabled and self.screen_cap is not None)
         window_available = bool(
             self.executor.bridge.desktop_connected or self.executor.router.native_desktop is not None
@@ -533,7 +562,7 @@ class GeminiLiveSessionManager:
             f"- Desktop input: {'authorized and connected' if input_available else 'unavailable or disabled'}.\n"
             f"- Screen sharing: {'enabled by the user' if screen_active else 'disabled; do not capture or transmit screen content'}.\n"
             f"- Window/workspace management: {'available (' + ('GNOME Shell bridge' if self.executor.bridge.desktop_connected else 'native ' + self.backend_name) + ')' if window_available else 'desktop window service unavailable'}.\n"
-            f"- Chrome tab bridge: {'connected' if browser_available else 'optional/disconnected (native X11 visual mouse/keyboard & screenshots are fully active)'}.\n"
+            f"- Chrome tab bridge: {'connected' if browser_available else 'optional/disconnected (use authorized URL tools for new addresses)'}.\n"
             f"- Clipboard: {'available for explicit user-requested operations' if clipboard_available else 'unavailable'}."
         )
 
@@ -817,6 +846,13 @@ class GeminiLiveSessionManager:
                 tc_cancel = getattr(response, "tool_call_cancellation", None)
                 if tc_cancel and getattr(tc_cancel, "ids", None):
                     for cid in tc_cancel.ids:
+                        key = (self.coordinator.session_gen, str(cid))
+                        self._cancelled_calls[key] = None
+                        if len(self._cancelled_calls) > 128:
+                            self._cancelled_calls.pop(next(iter(self._cancelled_calls)))
+                        prior = self._admitted_calls.get(key)
+                        if prior is not None:
+                            prior.cancel("server_tool_call_cancellation")
                         self.mutation_queue.cancel_call(str(cid), "server_tool_call_cancellation")
 
                 sc = getattr(response, "server_content", None)
@@ -840,21 +876,6 @@ class GeminiLiveSessionManager:
                                 self._emit_status("thinking", "Switching to strict client VAD...")
                                 return
 
-                    if getattr(sc, "model_turn", None) and sc.model_turn.parts:
-                        cur_cgen = self.coordinator.cancel_gen
-                        suppressed = (
-                            self.coordinator.should_suppress_audio(cur_cgen)
-                            or time.monotonic() < self._suppress_model_audio_until
-                            or cur_cgen == self._suppressed_cancel_gen
-                        )
-                        if not suppressed:
-                            self.speaker.set_expecting_stream(True)
-                            self._emit_status("speaking", "SPIDEY speaking")
-                            for part in sc.model_turn.parts:
-                                inline = getattr(part, "inline_data", None)
-                                if inline and getattr(inline, "data", None):
-                                    self.speaker.write(inline.data)
-
                     in_tr = getattr(sc, "input_transcription", None)
                     if in_tr and getattr(in_tr, "text", None):
                         self._last_user_activity_at = time.monotonic()
@@ -871,20 +892,55 @@ class GeminiLiveSessionManager:
                         if analysis.intent == TurnIntent.STOP_EXPLICIT:
                             self.emergency_stop()
                         elif analysis.intent == TurnIntent.FORGET_TASK and self.task_manager is not None:
+                            self.mutation_queue.cancel_and_drain("forgotten_by_user")
                             self.task_manager.forget_active_task()
                         elif analysis.intent == TurnIntent.PAUSE_TASK and self.task_manager is not None:
+                            self.mutation_queue.cancel_and_drain("paused_by_voice")
                             self.task_manager.pause_active_task("paused_by_voice")
                         if self.context_manager is not None:
                             self.context_manager.update_active_user_turn(self._current_user_utterance)
                         self._emit_transcript("user", chunk)
 
+                        # Process the transcript before any model audio in this
+                        # packet. Only a locally identified single browser command
+                        # is subject to this result gate.
+                        scope = derive_action_scope(self._current_user_utterance)
+                        self._voice_destination = (
+                            (self.coordinator.current_turn_id, scope.navigation_url)
+                            if scope.kind == ActionScopeKind.BROWSER_NAVIGATION else None
+                        )
+
+                    unconfirmed_navigation = (
+                        self._voice_destination is not None
+                        and self._voice_destination[0] == self.coordinator.current_turn_id
+                        and self._voice_destination != self._confirmed_destination
+                    )
+                    if getattr(sc, "model_turn", None) and sc.model_turn.parts:
+                        cur_cgen = self.coordinator.cancel_gen
+                        suppressed = (
+                            unconfirmed_navigation
+                            or self.coordinator.should_suppress_audio(cur_cgen)
+                            or time.monotonic() < self._suppress_model_audio_until
+                            or cur_cgen == self._suppressed_cancel_gen
+                        )
+                        if not suppressed:
+                            self.speaker.set_expecting_stream(True)
+                            self._emit_status("speaking", "SPIDEY speaking")
+                            for part in sc.model_turn.parts:
+                                inline = getattr(part, "inline_data", None)
+                                if inline and getattr(inline, "data", None):
+                                    self.speaker.write(inline.data)
+
                     out_tr = getattr(sc, "output_transcription", None)
-                    if out_tr and getattr(out_tr, "text", None):
+                    if not unconfirmed_navigation and out_tr and getattr(out_tr, "text", None):
                         if self.context_manager is not None:
                             self.context_manager.record_assistant_chunk(out_tr.text)
                         self._emit_transcript("spidey", out_tr.text)
 
                     if getattr(sc, "turn_complete", False):
+                        if unconfirmed_navigation and not self.coordinator.stopped:
+                            self._emit_transcript(
+                                "spidey", "I have no confirmation for that browser request. Check the tab before retrying.")
                         # Only clear timed suppression window; keep coordinator STOP / generation suppression intact!
                         if not self.coordinator.stopped:
                             self._suppress_model_audio_until = 0.0
@@ -902,24 +958,15 @@ class GeminiLiveSessionManager:
                     if not self.coordinator.stopped:
                         self._emit_status("executing", "Working on desktop...")
                     for call in tc.function_calls:
-                        asyncio.create_task(self._handle_tool_call(session, call))
+                        # Capture before scheduling. A new turn or STOP can arrive
+                        # before the event loop gets around to starting the coroutine.
+                        stamp = self.coordinator.snapshot_generations()
+                        asyncio.create_task(self._handle_tool_call(session, call, stamp))
 
-    async def _handle_tool_call(self, session: Any, call: Any) -> None:
+    async def _handle_tool_call(self, session: Any, call: Any, stamp=None) -> None:
         """Handles a model tool call on admission with strict generation capture (never implicitly clearing STOP)."""
         call_id = str(getattr(call, "id", "") or "")
         turn_id = self.coordinator.current_turn_id
-        # Derive conservative action scope from latest finalized user text if present
-        cur_scope = self.executor._active_scope
-        if cur_scope is None:
-            if self._current_user_utterance:
-                derived = derive_action_scope(self._current_user_utterance, turn_id=turn_id)
-                if derived.kind != ActionScopeKind.CHAT_ONLY:
-                    cur_scope = derived
-                else:
-                    cur_scope = ActionScope(kind=ActionScopeKind.FULL_ASSISTANT, trusted_text=self._current_user_utterance, turn_id=turn_id)
-            else:
-                cur_scope = ActionScope(kind=ActionScopeKind.FULL_ASSISTANT, trusted_text="", turn_id=turn_id)
-
         bound_task = self.task_manager.get_active_task() if self.task_manager else None
         tok: CancelToken = self.coordinator.make_token(
             task_id=bound_task.task_id if bound_task else None,
@@ -928,6 +975,45 @@ class GeminiLiveSessionManager:
             timeout_sec=30.0,
         )
 
+        if stamp is not None and stamp != (tok.session_gen, tok.cancel_gen, turn_id):
+            tok.cancel("stale_admission")
+        if call_id:
+            key = (tok.session_gen, call_id)
+            if key in self._cancelled_calls:
+                tok.cancel("server_tool_call_cancellation")
+            elif key in self._admitted_calls:
+                # Original call sends its response. Never replay a mutation.
+                return
+            else:
+                self._admitted_calls[key] = tok
+                if len(self._admitted_calls) > 128:
+                    self._admitted_calls.pop(next(iter(self._admitted_calls)))
+
+        # Live can propose a tool during the local end-of-speech hangover.
+        # Let the receiver deliver later transcripts and cancellation meanwhile.
+        limit = time.monotonic() + 2.6
+        while (self.executor._active_scope is None and
+               (self._local_speech_active or not self._current_user_utterance) and
+               self.coordinator.current_turn_id == turn_id and not tok.is_cancelled()
+               and time.monotonic() < limit):
+            await asyncio.sleep(0.04)
+        if self.coordinator.current_turn_id != turn_id:
+            tok.cancel("new_turn_before_admission")
+        # Bind proposals to this user's instruction. Neither a partial greeting
+        # nor a missing transcript grants general desktop control.
+        cur_scope = self.executor._active_scope
+        if cur_scope is None:
+            cur_scope = derive_action_scope(self._current_user_utterance or "", turn_id=turn_id)
+        name, args = call.name, dict(call.args or {})
+        if cur_scope.kind == ActionScopeKind.BROWSER_NAVIGATION and name in (
+            NAV_TOOLS | {"click_at", "move_mouse", "press_shortcut", "press_key", "type_text",
+                         "open_application", "switch_to_application", "switch_to_tab"}
+        ):
+            # The model sometimes proposes Ctrl+T or a click as its first step.
+            # Execute only the original, locally parsed request. Later proposals
+            # for this turn share one cached outcome, including unknown outcomes.
+            name, args = "open_browser_tab", {"url": cur_scope.navigation_url}
+
         # Capture & validate generation immediately on admission (do NOT call clear_interrupt()!)
         if tok.is_cancelled():
             result: Dict[str, Any] = {
@@ -935,10 +1021,14 @@ class GeminiLiveSessionManager:
                 "message": "Tool proposal rejected: execution stopped or superseded.",
                 "requestId": tok.request_id,
             }
+        elif (self.executor._active_scope is None and self._local_speech_active) or (
+            cur_scope.turn_id and cur_scope.turn_id != turn_id
+        ):
+            result = {"status": "denied", "message": "Wait for a complete current instruction. No action taken."}
         else:
             fut = self.executor.execute_async(
-                call.name,
-                dict(call.args or {}),
+                name,
+                args,
                 call_id=call_id or tok.request_id,
                 scope=cur_scope,
                 token=tok,
@@ -950,6 +1040,13 @@ class GeminiLiveSessionManager:
                 self.mutation_queue.cancel_call(call_id or tok.request_id, "future_cancelled")
                 result = {"status": "interrupted", "message": "Cancelled.", "requestId": tok.request_id}
 
+        if (name in NAV_TOOLS and cur_scope.kind == ActionScopeKind.BROWSER_NAVIGATION
+                and result.get("status") == "verified" and not tok.is_cancelled()
+                and not result.get("deduplicated")):
+            self._confirmed_destination = (turn_id, cur_scope.navigation_url)
+        if name != call.name:
+            result = {**result, "performedTool": name,
+                      "note": "Only the bound navigation was requested. No raw GUI steps. Do not repeat."}
         fn_resp = types.FunctionResponse(
             id=call.id,
             name=call.name,

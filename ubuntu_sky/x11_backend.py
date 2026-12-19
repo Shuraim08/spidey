@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence, Tuple
 
-from ubuntu_sky.desktop_backend import CapturedFrame, PasteText
+from ubuntu_sky.desktop_backend import CapturedFrame, ForegroundChanged, PasteText
 from ubuntu_sky.desktop_state import (
     DesktopSnapshot,
     RunningAppInfo,
@@ -25,6 +25,12 @@ from ubuntu_sky.desktop_state import (
 )
 
 log = logging.getLogger("spidey.x11")
+
+
+class _IdleInfo(ctypes.Structure):
+    _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int),
+                ("kind", ctypes.c_int), ("til_or_since", ctypes.c_ulong),
+                ("idle", ctypes.c_ulong), ("event_mask", ctypes.c_ulong)]
 
 
 class _ClientMessageData(ctypes.Union):
@@ -78,6 +84,25 @@ class X11Connection:
         self.root = self.xlib.XRootWindow(self.display, self.screen)
         self._atoms: dict[str, int] = {}
         self._lock = threading.RLock()
+
+        self._idle_query = None
+        try:
+            xss = ctypes.CDLL(ctypes.util.find_library("Xss") or "libXss.so.1")
+            query = xss.XScreenSaverQueryInfo
+            query.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_IdleInfo)]
+            query.restype = ctypes.c_int
+            self._idle_query = query
+        except (AttributeError, OSError):
+            pass
+
+    def input_idle_ms(self) -> Optional[int]:
+        """Time since X input only. Never read key contents or install hooks."""
+        with self._lock:
+            if self.display and self._idle_query:
+                info = _IdleInfo()
+                if self._idle_query(self.display, self.root, ctypes.byref(info)):
+                    return int(info.idle)
+        return None
 
     def _configure(self) -> None:
         self.xlib.XInitThreads.argtypes = []
@@ -386,6 +411,9 @@ class X11WindowManager:
     @staticmethod
     def _normalized(value: str) -> str:
         return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+    def session_locked(self) -> bool:
+        return self._session_locked()
 
     def _session_locked(self) -> bool:
         try:
@@ -740,6 +768,22 @@ class X11InputController:
         if self._closed:
             raise RuntimeError("X11 input controller is closed.")
 
+    def await_quiet(self, token, seconds: float = 1.8) -> None:
+        # Wait for a small gap in activity. Background work never needs this.
+        read = getattr(self.connection, "input_idle_ms", None)
+        if not callable(read):
+            return
+        deadline = time.monotonic() + seconds
+        while True:
+            if token.is_cancelled() or self._cancelled.is_set():
+                raise InterruptedError("Input cancelled.")
+            idle = read()
+            if not isinstance(idle, int) or idle >= 240:
+                return
+            if time.monotonic() >= deadline:
+                raise ForegroundChanged("Input still active. Keep the task and refresh its foreground target.")
+            token.wait(0.04)
+
     def move_to_raw(self, x: float, y: float) -> None:
         self._ensure_open()
         physical_x, physical_y = self._logical_to_physical(x, y)
@@ -775,7 +819,7 @@ class X11InputController:
         sx, sy = self.cursor_position
         dist = math.hypot(x - sx, y - sy)
         if duration <= 0 or dist < 2:
-            if self._is_cancelled(cancel_event):
+            if self._is_cancelled(cancel_event) or self._cancelled.is_set():
                 return False
             self.move_to_raw(x, y)
             return True
@@ -785,8 +829,14 @@ class X11InputController:
         step_delay = max(0.0, eff_duration / count)
         for index in range(1, count + 1):
             if self._is_cancelled(cancel_event) or self._cancelled.is_set():
-                self.release_all()
+                # This move was superseded. Only emergency release_all latches STOP.
+                # drag() releases its button in finally.
                 return False
+            if index > 1:
+                px, py = self._cursor_x, self._cursor_y
+                ax, ay = self.cursor_position
+                if math.hypot(px - ax, py - ay) > 10:
+                    raise ForegroundChanged("Pointer moved during animation. Re-observe before acting.")
             progress = index / count
             eased = 4 * progress**3 if progress < 0.5 else 1 - ((-2 * progress + 2) ** 3) / 2
             self.move_to_raw(sx + (x - sx) * eased, sy + (y - sy) * eased)
@@ -804,6 +854,8 @@ class X11InputController:
         with self._lock:
             self._ensure_open()
             if pressed:
+                if self._cancelled.is_set():
+                    raise InterruptedError("Button cancelled.")
                 self.connection.fake_button(button, True)
                 self._pressed_buttons.add(button)
             elif button in self._pressed_buttons:
@@ -825,6 +877,9 @@ class X11InputController:
             if not self.move_smooth(x, y, duration=move_duration, cancel_event=cancel_event):
                 raise InterruptedError("Click was cancelled before dispatch.")
             time.sleep(0.05)
+            ax, ay = self.cursor_position
+            if math.hypot(ax - x, ay - y) > 6:
+                raise ForegroundChanged("Pointer moved before click. Refresh target.")
         code = self._button(button)
         for index in range(max(1, int(clicks))):
             if self._is_cancelled(cancel_event) or self._cancelled.is_set():
@@ -898,6 +953,8 @@ class X11InputController:
         with self._lock:
             self._ensure_open()
             if pressed:
+                if self._cancelled.is_set():
+                    raise InterruptedError("Key cancelled.")
                 self.connection.fake_keycode(keycode, True)
                 self._pressed_keys.add(keycode)
             elif keycode in self._pressed_keys:

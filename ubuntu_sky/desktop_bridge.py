@@ -119,6 +119,7 @@ class BrowserBridgeState:
         epoch: str,
         extension_id: str,
         raw_tabs: List[Dict[str, Any]],
+        background_navigation: bool = False,
     ) -> None:
         now = time.time()
         with self._lock:
@@ -127,6 +128,7 @@ class BrowserBridgeState:
                 "epoch": epoch,
                 "extension_id": extension_id,
                 "updated_at": now,
+                "background_navigation": background_navigation,
             }
             # Replace all tabs for this profile cleanly on resnapshot
             for k in [k for k, v in self._tabs.items() if v.profile_id == profile_id]:
@@ -207,6 +209,27 @@ class BrowserBridgeState:
             if len(all_wids) == 1 and len(chrome_wins) == 1:
                 wid = next(iter(all_wids))
                 self._verified_window_map[(profile_id, wid)] = chrome_wins[0].id
+
+    def focused_tab_key(self):
+        with self._lock:
+            keys = [t.ref for t in self._tabs.values() if t.active and t.window_focused]
+            return keys[0] if len(keys) == 1 else None
+
+    def navigation_target(self):
+        """Use only an unambiguous regular Chrome window with a compatible worker."""
+        with self._lock:
+            windows = {(t.profile_id, t.window_id, t.epoch) for t in self._tabs.values()}
+            focused = {(t.profile_id, t.window_id, t.epoch) for t in self._tabs.values()
+                       if t.window_focused}
+            if not windows:
+                return None
+            choices = focused or windows
+            if len(choices) != 1:
+                return "ambiguous"
+            target = next(iter(choices))
+            if not self._profiles.get(target[0], {}).get("background_navigation"):
+                return None
+            return target
 
     def has_connected_profile(self) -> bool:
         with self._lock:
@@ -664,6 +687,7 @@ class DesktopBridgeServer:
                         epoch=str(msg.get("epoch", "")),
                         extension_id=str(msg.get("extensionId", "")),
                         raw_tabs=list(msg.get("tabs") or []),
+                        background_navigation=msg.get("backgroundNavigation") is True,
                     )
                     self.browser.reconcile_focus_pairing(profile_id, self.state.get())
                 elif op == "reply":
@@ -713,6 +737,10 @@ class DesktopBridgeServer:
         msg.update({"v": PROTOCOL_VERSION, "op": op, "requestId": req_id})
         try:
             with self._brow_write_lock:
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    with self._lock:
+                        self._pending_brow.pop(req_id, None)
+                    return {"status": "interrupted"}
                 write_framed_json(conn, msg)
         except Exception as exc:
             with self._lock:

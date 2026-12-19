@@ -256,6 +256,7 @@ class SpideyApp(QtCore.QObject):
         self.cfg = SkyConfig.load()
         self.memory = MemoryStore()
         self.task_manager = PersistentTaskManager(self.memory)
+        self.task_manager.is_temporary = lambda: bool(self.cfg.temporary_mode)
         self.context_manager = ContextManager(self.memory, self.task_manager)
         self.conversation_manager = ConversationTurnManager(
             base_eot_ms=self.cfg.end_of_speech_delay_ms,
@@ -406,6 +407,7 @@ class SpideyApp(QtCore.QObject):
             confirm_callback=self._confirm_from_worker,
             on_action=self._on_tool_action,
             clipboard_read=self.clipboard_broker.read_text if self.clipboard_broker else None,
+            is_temporary=lambda: bool(self.cfg.temporary_mode),
             clipboard_write=self.clipboard_broker.write_text if self.clipboard_broker else None,
             screen_bounds=self._logical_screen_bounds(),
         )

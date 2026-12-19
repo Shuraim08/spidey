@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -135,7 +138,10 @@ def test_tentative_ducking_and_partial_response_continuity_on_barge_in(tmp_path:
         plan=["Launch Chrome", "Focus address bar", "Search Python docs"],
         status="executing",
     )
-    tm.record_action_checkpoint("Launched Chrome", advance_step=True)
+    before = tm.record_action_checkpoint("Launched Chrome", advance_step=True)
+    assert before is not None and before.current_step_index == 1
+    assert before.status == "executing" and not before.needs_reverify
+    in_flight = executor.coordinator.make_token(task_id=task.task_id, step_index=1)
 
     mgr = GeminiLiveSessionManager(
         cfg,
@@ -155,7 +161,7 @@ def test_tentative_ducking_and_partial_response_continuity_on_barge_in(tmp_path:
     for i in range(10):
         mgr.handle_vad_event(proc.process_frame(_make_fan_frame(i, 0.005), ai_speaking=True, playback_rms=0.06))
 
-    # Genuine user barge-in -> should confirm, flush speaker, pause (NOT delete!) task, save partial response
+    # Speech onset interrupts playback. Only a task-control instruction pauses work.
     confirmed = False
     for f in _make_speech_frames(700, amp=0.25):
         res = proc.process_frame(f, ai_speaking=True, playback_rms=0.06)
@@ -165,17 +171,94 @@ def test_tentative_ducking_and_partial_response_continuity_on_barge_in(tmp_path:
             break
 
     assert confirmed
-    speaker.flush.assert_called()
+    speaker.set_ducked.assert_any_call(True)
+    speaker.flush.assert_called_once()
+    assert "launched Chrome" in cm.peek_interrupted_partial()
+    assert not in_flight.is_cancelled()
+    assert not executor.cancel_event.is_set()
     active = tm.get_active_task()
     assert active is not None
     assert active.task_id == task.task_id
-    assert active.status == "paused"
-    assert active.needs_reverify is True
+    assert active.status == "executing"
+    assert active.needs_reverify is False
+    assert active.current_step_index == before.current_step_index
+    assert active.completed_steps == before.completed_steps
+    assert active.pending_steps == before.pending_steps
+    assert active.last_successful_action == before.last_successful_action
 
     reconn = cm.build_reconnection_context()
     assert "Search Python docs in Chrome" in reconn
     assert "launched Chrome" in reconn
+    executor.mutation_queue.close()
     mem.close()
+
+
+def _check_explicit_voice_control(tmp_path: Path, command: str, *, emergency: bool):
+    """Feed a transcript to the live receiver while one action runs and another waits."""
+    mem = MemoryStore(tmp_path / "voice-control.db")
+    tm = PersistentTaskManager(mem)
+    ctrl = MagicMock()
+    executor = DesktopActionExecutor(ctrl, None, task_manager=tm)
+    speaker = MagicMock()
+    speaker.playback_state.return_value = (True, 0.08)
+    mgr = GeminiLiveSessionManager(
+        SkyConfig(), executor, None, MagicMock(), speaker, task_manager=tm,
+    )
+    mgr._connected = True
+    started = threading.Event()
+
+    def running_step(token):
+        started.set()
+        return {"status": "interrupted" if token.wait(5) else "timed_out"}
+
+    async def receive():
+        yield SimpleNamespace(server_content=SimpleNamespace(
+            input_transcription=SimpleNamespace(text=command),
+        ))
+        # End the simulated stream without calling stop(), which would mask a failure.
+        mgr._stop_requested.set()
+
+    try:
+        task = tm.create_task("Search the web", "Search the web",
+                              plan=["Open browser", "Search"], status="executing")
+        tm.record_action_checkpoint("Opened browser", advance_step=True)
+        token = executor.coordinator.make_token(task_id=task.task_id, step_index=1)
+        running = executor.mutation_queue.submit(call_id="running", token=token, fn=running_step)
+        assert started.wait(2)
+        waiting = executor.execute_async("press_key", {"key": "enter"}, call_id="waiting")
+
+        asyncio.run(mgr._receive_loop(SimpleNamespace(receive=receive)))
+
+        assert token.is_cancelled()
+        assert running.result(timeout=2)["status"] == "interrupted"
+        assert waiting.result(timeout=2)["status"] == "interrupted"
+        ctrl.press_key.assert_not_called()
+        active = tm.get_active_task()
+        assert active is not None and active.task_id == task.task_id
+        assert active.status == "paused"
+        assert active.needs_reverify is True
+        assert active.current_step_index == 1
+        assert active.completed_steps == ["Open browser"]
+        assert active.pending_steps == ["Search"]
+        assert executor.coordinator.stopped is emergency
+        assert executor.cancel_event.is_set() is emergency
+        if emergency:
+            ctrl.release_all.assert_called_once()
+            speaker.flush.assert_called_once()
+            assert executor.coordinator.make_token().is_cancelled()
+        else:
+            assert active.app_context["pause_reason"] == "paused_by_voice"
+    finally:
+        executor.mutation_queue.close()
+        mem.close()
+
+
+def test_spoken_pause_preserves_checkpoint_and_requires_reverification(tmp_path: Path):
+    _check_explicit_voice_control(tmp_path, "Pause", emergency=False)
+
+
+def test_spoken_stop_blocks_further_input_and_preserves_checkpoint(tmp_path: Path):
+    _check_explicit_voice_control(tmp_path, "Stop", emergency=True)
 
 
 def test_task_persistence_across_restart_and_confirmation_guard(tmp_path: Path):

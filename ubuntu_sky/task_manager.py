@@ -87,6 +87,15 @@ class PersistentTaskManager:
         self._lock = store.lock
         self._ephemeral_tasks: Dict[str, TaskRecord] = {}
         self._ephemeral_outcomes: Dict[str, Dict[str, Any]] = {}
+        # Set by the app from the Temporary/Private toggle. While on, nothing new is written to SQLite.
+        self.is_temporary = lambda: False
+
+    @property
+    def temporary_mode(self) -> bool:
+        try:
+            return bool(self.is_temporary())
+        except Exception:
+            return False
 
     def _row_to_task(self, row) -> TaskRecord:
         return TaskRecord(
@@ -173,7 +182,7 @@ class PersistentTaskManager:
         now = time.time()
         steps = [str(s).strip() for s in (plan or []) if str(s).strip()]
         ctx = dict(app_context or {})
-        if temporary:
+        if temporary or self.temporary_mode:
             ctx["temporary"] = True
         task = TaskRecord(
             task_id=f"tsk_{uuid.uuid4().hex[:10]}",
@@ -263,10 +272,10 @@ class PersistentTaskManager:
         res_json = json.dumps(result or {}, ensure_ascii=False, default=str)[:4000]
 
         task = self.get_task(task_id) if task_id else None
-        if task is not None and task.app_context.get("temporary"):
+        if (task is not None and task.app_context.get("temporary")) or (task is None and self.temporary_mode):
             self._ephemeral_outcomes[request_id] = {
                 "request_id": request_id,
-                "task_id": task.task_id,
+                "task_id": task.task_id if task is not None else None,
                 "step_index": step_index,
                 "action_name": action_name,
                 "target_ref": target_ref,
@@ -275,7 +284,9 @@ class PersistentTaskManager:
                 "result": dict(result or {}),
                 "updated_at": now,
             }
-            if norm_status == "verified":
+            while len(self._ephemeral_outcomes) > 512:
+                self._ephemeral_outcomes.pop(next(iter(self._ephemeral_outcomes)))
+            if task is not None and norm_status == "verified":
                 task.last_successful_action = summary or task.last_successful_action
                 if advance_step and task.pending_steps:
                     if step_index is None or step_index == task.current_step_index:

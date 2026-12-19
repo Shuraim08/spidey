@@ -29,6 +29,10 @@ class CapturedFrame:
     cursor_position: Optional[Tuple[float, float]] = None
 
 
+class ForegroundChanged(RuntimeError):
+    """Yield this foreground action for a fresh observation. Keep the task alive."""
+
+
 class DesktopInput(Protocol):
     @property
     def logical_bounds(self) -> Tuple[int, int, int, int]: ...
