@@ -609,6 +609,21 @@ SWITCH_TOOLS = frozenset({
 })
 
 
+
+_UNFINISHED_TAIL_RE = re.compile(
+    r"(?:\b(?:can|could|would|will) you|\band|\bthe|\bto|\ba|\ban|\bfor|\binto|\bin|\bon|\blet me|"
+    r"\bi want(?: to)?|\baur|\bki|\bko|\bmein)\s*[.,!?]*$",
+    re.IGNORECASE,
+)
+
+
+def _looks_unfinished(text: str) -> bool:
+    """A speech fragment cut off mid-instruction ("hey can you", "open the")."""
+    clean = re.sub(r"^\s*(?:hey|ok|okay)?\s*spidey[,\s]*", "", text or "", flags=re.I).strip()
+    if len(clean.split()) == 0:
+        return True
+    return bool(_UNFINISHED_TAIL_RE.search(clean))
+
 @dataclass(frozen=True)
 class ActionScope:
     kind: ActionScopeKind
@@ -647,9 +662,20 @@ class ActionScope:
         if self.kind == ActionScopeKind.LOCAL_QUERY:
             return False, "Query-only turn cannot mutate desktop state."
 
-        if self.kind == ActionScopeKind.CHAT_ONLY:
-            return False, "Conversation turn has no desktop mutation scope."
+        if self.kind == ActionScopeKind.FULL_ASSISTANT and _looks_unfinished(self.trusted_text):
+            return False, "Wait for the user to finish the instruction."
 
+        if self.kind == ActionScopeKind.CHAT_ONLY:
+            # Natural follow-ups ("yes do it", "try again", "type it there") carry no action
+            # keyword but continue the user's request. With desktop control granted they may
+            # act. Only an unfinished fragment ("hey can you ...") may not authorize input.
+            if _looks_unfinished(self.trusted_text):
+                return False, "Wait for the user to finish the instruction."
+            # Follow-ups may act inside what is already open. Opening apps, windows, tabs or
+            # addresses needs an explicit "open ..." instruction, which has its own checks.
+            if tool_name in CREATION_TOOLS or tool_name in ("open_browser_tab", "search_web"):
+                return False, "Opening a new app, window, tab or address needs an explicit open request from the user."
+            return True, "ok"
         if self.kind == ActionScopeKind.TASK_CONTROL:
             if re.match(r"^(?:resume|continue)\b", self.trusted_text, re.I):
                 return True, "ok"

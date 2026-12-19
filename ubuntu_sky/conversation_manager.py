@@ -161,6 +161,19 @@ _TASK_CANCEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+def _is_standalone_pause(clean: str) -> bool:
+    """True only when the whole utterance is a pause command ("wait", "hold on, spidey", "ruko").
+    A pause word inside a longer sentence ("wait, open Chrome", "wait for the page to load",
+    "ek minute, search YouTube") is ordinary speech and must not pause desktop control."""
+    core = re.sub(r"[,.!?।؟،]", " ", clean.lower())
+    core = re.sub(r"\b(?:hey|ok|okay|please|spidey|ji|bhai|yaar)\b", " ", core)
+    core = " ".join(core.split())
+    if not core:
+        return False
+    alts = "|".join(re.escape(t) for t in sorted(_PAUSE_TOKENS, key=len, reverse=True))
+    return re.fullmatch(rf"(?:{alts})(?:\s+(?:{alts}))*", core) is not None
+
+
 _PAUSE_TOKENS = (
     "wait", "wait a minute", "wait a sec", "hold on", "pause", "hang on",
     "ek minute", "ek second", "ruko", "thairo", "zara ruko",
@@ -292,7 +305,7 @@ class ConversationTurnManager:
             )
 
         # 3. Bare Wait / Pause tokens across English, Roman HI/UR, Devanagari, and Urdu script
-        if not is_dictation and (clean in _PAUSE_TOKENS or any(re.search(rf"(?:^|\s){re.escape(pt)}(?:\s|$)", clean) for pt in _PAUSE_TOKENS)):
+        if not is_dictation and _is_standalone_pause(clean):
             # Guard "wait no / wait actually" -> correction rather than bare Wait
             if not _CORRECTION_RE.search(clean):
                 return IntentAnalysis(

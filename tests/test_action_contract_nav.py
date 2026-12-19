@@ -108,7 +108,7 @@ def test_non_idempotent_nav_never_retries_or_falls_back_after_outcome_unknown():
         ex.close()
 
 
-def test_turn_loop_guard_pauses_task_and_resume_continues(tmp_path):
+def test_turn_loop_guard_rejects_the_repeat_without_disabling_control(tmp_path):
     from ubuntu_sky.memory_db import MemoryStore
     from ubuntu_sky.runtime_state import ControlMode
     from ubuntu_sky.task_manager import PersistentTaskManager
@@ -131,22 +131,22 @@ def test_turn_loop_guard_pauses_task_and_resume_continues(tmp_path):
         on_pause_notice=notices.append,
     )
     try:
-        # 4th identical proposal in the same turn pauses (does NOT stop/fail) and emits notice
+        # 4th identical proposal in the same turn is rejected. It must NOT pause SPIDEY:
+        # a global pause left every later request "restricted" until the user said resume.
         for _ in range(3):
             r = ex.execute("click_at", {"x": 100, "y": 100}, token=coord.make_token(turn_id="turn_loop"))
             assert r["status"] == "dispatched"
         blocked = ex.execute("click_at", {"x": 100, "y": 100}, token=coord.make_token(turn_id="turn_loop"))
-        assert blocked["status"] == "paused"
+        assert blocked["status"] == "rejected"
         assert blocked["loopGuard"] is True
-        assert rt.snapshot().mode == ControlMode.PAUSED
-        assert tm.get_task(task.task_id).status == "paused"
-        assert any("resume" in n.lower() for n in notices)
-
-        # Explicit resume clears pause and resets loop guard so work continues cleanly
-        ex.clear_interrupt()
+        assert ctrl.click.call_count == 3
         assert rt.snapshot().mode == ControlMode.RUNNING
-        resumed = ex.execute("click_at", {"x": 100, "y": 100}, token=coord.make_token(turn_id="turn_loop"))
-        assert resumed["status"] == "dispatched"
+        assert tm.get_task(task.task_id).status == "executing"
+        assert notices and "resume" not in notices[-1].lower()
+
+        # A different action in the same turn works immediately, without any resume.
+        other = ex.execute("click_at", {"x": 300, "y": 300}, token=coord.make_token(turn_id="turn_loop"))
+        assert other["status"] == "dispatched"
     finally:
         ex.close()
         mem.close()

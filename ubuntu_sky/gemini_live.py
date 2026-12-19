@@ -289,6 +289,15 @@ class GeminiLiveSessionManager:
             self.context_manager.finalize_assistant_turn(interrupted=True)
         self._emit_status("paused", "Emergency stop")
 
+    def _end_pause_for_new_instruction(self, scope: Any, intent: Any) -> None:
+        """A pause (not a STOP) ends as soon as the user gives a new instruction."""
+        snap = self.runtime_state.snapshot()
+        if (snap.mode == ControlMode.PAUSED and not snap.session_locked
+                and intent not in (TurnIntent.PAUSE_TASK, TurnIntent.STOP_EXPLICIT)
+                and scope.kind not in (ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY)):
+            self.runtime_state.resume(by_user=True, reason="new_instruction")
+            log.info("Pause (%s) ended by a new user instruction.", snap.stop_reason or "paused")
+
     def pause_execution(self, reason: str = "paused_by_user") -> None:
         """Pauses active execution/task without entering STOPPED (preserves completed_steps)."""
         self.runtime_state.pause(reason, cancel_pending=True)
@@ -355,6 +364,7 @@ class GeminiLiveSessionManager:
                 self._emit_transcript("spidey", "I'm stopped — say resume to continue.")
                 return
             if not is_stopped:
+                self._end_pause_for_new_instruction(scope, analysis.intent)
                 self._suppress_model_audio_until = 0.0
                 self.coordinator.clear_audio_suppression_for_new_turn()
 
@@ -817,7 +827,9 @@ class GeminiLiveSessionManager:
                     self.conversation_manager.diagnostics.record("network_disconnection", msg)
 
                 self.mutation_queue.cancel_and_drain("disconnected")
-                self.runtime_state.pause("disconnected", cancel_pending=True)
+                # Cancel in-flight work and pause the task record only. Control stays RUNNING so
+                # new commands work after the automatic reconnect.
+                self.coordinator.bump_cancel("disconnected")
                 self.runtime_state.set_speech_state(SpeechState.IDLE)
                 self._admitted_calls.clear()
                 if self.task_manager is not None:
@@ -1009,6 +1021,8 @@ class GeminiLiveSessionManager:
                         ):
                             self._stopped_reply_turn_id = cur_turn
                             self._emit_transcript("spidey", "I'm stopped — say resume to continue.")
+                        elif not is_stopped:
+                            self._end_pause_for_new_instruction(scope, analysis.intent)
                         self._voice_destination = (
                             (cur_turn, scope.navigation_url)
                             if scope.kind == ActionScopeKind.BROWSER_NAVIGATION else None

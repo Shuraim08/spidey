@@ -653,14 +653,16 @@ class DesktopActionExecutor:
         if not is_read_only and name not in ("task_control", "manage_task"):
             guard_msg = self.loop_guard.record_and_check(tok.turn_id, name, args)
             if guard_msg is not None:
-                self.pause("loop_guard")
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="loop_guard", summary=guard_msg, status="paused")
+                # Reject this one call only. Pausing all desktop control here left SPIDEY
+                # "restricted" until the user happened to say "resume".
+                guard_msg = guard_msg.replace(" — say resume to continue.", ". Try a different approach or ask the user.")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="loop_guard", summary=guard_msg, status="denied")
                 if self.on_pause_notice is not None:
                     try:
                         self.on_pause_notice(guard_msg)
                     except Exception:
                         pass
-                return {"status": "paused", "loopGuard": True, "message": guard_msg, "requestId": tok.request_id}
+                return {"status": "rejected", "loopGuard": True, "message": guard_msg + " Nothing was done; desktop control is still available.", "requestId": tok.request_id}
 
         if name in NAV_TOOLS and effective_scope and effective_scope.kind == ActionScopeKind.BROWSER_NAVIGATION:
             # A retry through a different tool must not create a second tab.

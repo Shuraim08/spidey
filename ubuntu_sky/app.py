@@ -508,7 +508,7 @@ class SpideyApp(QtCore.QObject):
         self.runtime_state.set_ready(session_locked=bool(snap.locked))
         if snap.locked and not self._last_locked:
             self._last_locked = True
-            # Screen lock -> PAUSED (not STOPPED); unlock does not auto-resume.
+            # Screen lock -> PAUSED (not STOPPED); unlock ends this pause below.
             if self.executor:
                 self.executor.pause("screen_locked")
             else:
@@ -519,6 +519,11 @@ class SpideyApp(QtCore.QObject):
                     self.task_manager.pause_active_task("screen_locked")
         elif not snap.locked and self._last_locked:
             self._last_locked = False
+            # The lock paused control; unlocking ends that pause (a STOP stays a STOP).
+            # The interrupted task itself stays paused until the user says continue.
+            cur = self.runtime_state.snapshot()
+            if cur.mode == ControlMode.PAUSED and cur.stop_reason == "screen_locked":
+                self.runtime_state.resume(by_user=False, reason="unlocked")
 
     def _sync_capabilities(self, running: bool = True) -> None:
         active_task = self.task_manager.get_active_task() if self.task_manager else None
