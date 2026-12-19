@@ -24,6 +24,7 @@ from ubuntu_sky.desktop_backend import DesktopInput, ForegroundChanged, ScreenCa
 from ubuntu_sky.desktop_bridge import DesktopBridgeServer
 from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
 from ubuntu_sky.frame_ledger import FrameLedger
+from ubuntu_sky.x11_backend import paste_chord_for
 from ubuntu_sky.intent_router import IntentRouter
 from ubuntu_sky.runtime_state import ControlMode, RuntimeState
 from ubuntu_sky.security import (
@@ -430,7 +431,7 @@ class DesktopActionExecutor:
         ctrl = self._require_input(tok)
         target = self._input_surface
         self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="paste", summary="Paste", status="attempted")
-        ctrl.hotkey(["ctrl", "v"])
+        ctrl.hotkey(paste_chord_for(self._focused_wm_class(tok)))
         self._push_fresh_frame()
         # Ctrl+V proves nothing about the destination. Report dispatch only and keep the
         # foreground identity so the caller can verify the pasted text in a fresh frame.
@@ -504,6 +505,24 @@ class DesktopActionExecutor:
         # A changed cursor position between steps is not cancellation or lost consent.
         self._input_surface = before
         return ctrl
+
+    def _focused_wm_class(self, token: CancelToken) -> str:
+        try:
+            snap = self.router._fresh_snapshot(token)[0]
+            win = snap.window_by_id(snap.focus) if snap is not None and snap.focus else None
+            return f"{win.wm_class} {win.app_id or ''}" if win is not None else ""
+        except Exception:
+            return ""
+
+    def _rebind_surface(self, token: CancelToken) -> None:
+        """SPIDEY's own key, shortcut or click may legitimately bring up a new window (a Save
+        dialog, a menu, a new app). Expect that window next, so only a change made by someone
+        else between steps counts as a foreground change."""
+        time.sleep(0.3)
+        try:
+            self._input_surface = self._surface(token)
+        except Exception:
+            self._input_surface = None
 
     def _stale_target(self, nx: float, ny: float) -> Optional[Dict[str, Any]]:
         """Refuse a pointer action when the screen around the target changed after the
@@ -1229,6 +1248,7 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="click", summary=summary, status="attempted", nx=x, ny=y)
                 ctrl.click(lx, ly, button=button, clicks=clicks, move_duration=sp["click_dur"], cancel_event=tok)
                 self._push_fresh_frame()
+                self._rebind_surface(tok)
                 res = {
                     "status": "dispatched",
                     "clicked": [lx, ly],
@@ -1316,6 +1336,7 @@ class DesktopActionExecutor:
                         return {"status": "outcome_unknown", "message": "Incomplete text. Enter withheld."}
                     self._require_input(tok).press_key("enter")
                 self._push_fresh_frame()
+                self._rebind_surface(tok)
                 res = {
                     "status": "dispatched",
                     "characters_typed": typed,
@@ -1335,6 +1356,7 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="attempted")
                 ctrl.press_key(key)
                 self._push_fresh_frame()
+                self._rebind_surface(tok)
                 res = {"status": "dispatched", "key": key, "message": "Key press was dispatched; target state is not verified."}
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="key", summary=f"Press key: {key}", status="dispatched", result=res)
                 return res
@@ -1379,6 +1401,7 @@ class DesktopActionExecutor:
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="shortcut", summary=f"Shortcut: {' + '.join(keys)}", status="attempted")
                 ctrl.hotkey(keys)
                 self._push_fresh_frame()
+                self._rebind_surface(tok)
                 res = {
                     "status": "dispatched",
                     "keys": keys,
@@ -1631,6 +1654,10 @@ class DesktopActionExecutor:
 
             return {"status": "error", "message": f"Unknown tool: {name}"}
         except ForegroundChanged as exc:
+            # Refuse this one action, then bind to whatever is in front now: the model gets a
+            # fresh screenshot and its next action is chosen for that window. Keeping the old
+            # binding refused every later input in the turn (Save dialog never got its name).
+            self._input_surface = None
             self._push_fresh_frame()
             return {"status": "needs_replan", "message": str(exc),
                     "instruction": "Keep the task. Reacquire the intended target. Never replay a blind click or Enter."}

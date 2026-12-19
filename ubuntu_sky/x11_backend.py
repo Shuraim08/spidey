@@ -653,6 +653,21 @@ class X11WindowManager:
         return {"status": "outcome_unknown", "message": "Window move was dispatched but not verified."}
 
 
+TERMINAL_WM_CLASSES = (
+    "gnome-terminal", "org.gnome.terminal", "kgx", "org.gnome.console", "ptyxis", "org.gnome.ptyxis",
+    "tilix", "terminator", "kitty", "alacritty", "konsole", "xfce4-terminal", "wezterm", "foot",
+    "mate-terminal", "lxterminal", "qterminal", "terminology", "guake", "tilda", "blackbox",
+)
+
+
+def paste_chord_for(wm_class: str) -> list[str]:
+    """Keyboard shortcut that pastes the clipboard in the focused window."""
+    cls = (wm_class or "").lower()
+    if any(name in cls for name in TERMINAL_WM_CLASSES):
+        return ["ctrl", "shift", "v"]
+    return ["ctrl", "v"]
+
+
 class X11InputController:
     _BUTTONS = {"left": 1, "middle": 2, "right": 3}
     _KEY_ALIASES = {

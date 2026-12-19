@@ -478,7 +478,17 @@ class SpideyApp(QtCore.QObject):
             ),
         )
 
+    def _focused_window_class(self) -> str:
+        try:
+            conn = self.x11_connection
+            win = conn.active_window() if conn is not None else 0
+            return " ".join(conn.window_class(win)) if win else ""
+        except Exception:
+            return ""
+
     def _paste_x11_text(self, text: str, cancel_event: Any) -> None:
+        from ubuntu_sky.x11_backend import paste_chord_for
+
         if self.clipboard_broker is None or self.input_ctrl is None:
             raise RuntimeError("X11 clipboard typing is unavailable without an active input controller.")
         snapshot = self.clipboard_broker.snapshot()
@@ -486,7 +496,9 @@ class SpideyApp(QtCore.QObject):
             self.clipboard_broker.write_text(text)
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Text input cancelled before paste.")
-            self.input_ctrl.hotkey(["ctrl", "v"])
+            # Terminals treat Ctrl+V as "insert next key literally" (Enter then shows as ^M);
+            # they paste with Ctrl+Shift+V.
+            self.input_ctrl.hotkey(paste_chord_for(self._focused_window_class()))
             deadline = time.monotonic() + 0.75
             while time.monotonic() < deadline:
                 if cancel_event is not None and cancel_event.is_set():
