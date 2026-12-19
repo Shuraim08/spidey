@@ -1,0 +1,215 @@
+"""Closed-loop observation: tool results carry a fresh screenshot, and clicks are refused
+when the screen around the target changed after the frame the model used.
+No display, network or Gemini account is used."""
+import asyncio
+import io
+import threading
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from PIL import Image, ImageDraw
+
+from ubuntu_sky.config import SkyConfig
+from ubuntu_sky.desktop_backend import CapturedFrame
+from ubuntu_sky.desktop_tools import DesktopActionExecutor
+from ubuntu_sky.frame_ledger import FrameLedger
+from ubuntu_sky.gemini_live import GeminiLiveSessionManager
+from ubuntu_sky.intent_router import derive_action_scope
+from ubuntu_sky.runtime_state import ControlMode, RuntimeState
+from ubuntu_sky.security import GenerationCoordinator
+
+W, H = 1280, 800
+
+
+def screen(popup=None):
+    img = Image.new("RGB", (W, H), (235, 235, 235))
+    d = ImageDraw.Draw(img)
+    d.rectangle((100, 100, 500, 160), fill=(30, 90, 200))       # a button near (234, 162) normalized
+    d.text((120, 120), "Submit", fill=(255, 255, 255))
+    if popup:
+        d.rectangle(popup, fill=(20, 20, 20))                     # a dialog covering part of the screen
+    return img
+
+
+def jpeg(img):
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=75)
+    return buf.getvalue()
+
+
+class FakeCapture:
+    """Behaves like X11ScreenCapture: capture_fresh(), get_latest_frame(), get_latest_jpeg()."""
+
+    def __init__(self, img):
+        self.img = img
+        self.fresh_calls = 0
+
+    def capture_fresh(self, timeout_sec=5.0):
+        self.fresh_calls += 1
+        return CapturedFrame(self.img, W, H, 1.0)
+
+    def get_latest_frame(self):
+        return CapturedFrame(self.img, W, H, 1.0)
+
+    def get_latest_jpeg(self, max_width=1280, quality=75):
+        data = jpeg(self.img)
+        return (data, W, H, W, H)
+
+
+# ---------------------------------------------------------------- FrameLedger
+
+def test_ledger_detects_change_only_near_the_target():
+    ledger = FrameLedger()
+    assert ledger.check_target(234, 162, screen()).changed is None  # nothing seen yet
+    ledger.record_sent_jpeg(jpeg(screen()))
+    assert ledger.check_target(234, 162, screen()).changed is False
+    covered = screen(popup=(80, 80, 600, 400))
+    assert ledger.check_target(234, 162, covered).changed is True
+    # A change far away from the target does not block it.
+    far = screen(popup=(1000, 600, 1270, 790))
+    assert ledger.check_target(234, 162, far).changed is False
+
+
+# ---------------------------------------------------------------- executor guard
+
+@pytest.fixture
+def rig():
+    coord = GenerationCoordinator()
+    rt = RuntimeState("x11", coordinator=coord, desktop_control_consent=True, screen_sharing_consent=True,
+                      input_ready=True, screen_ready=True, screen_sharing_active=True, mode=ControlMode.RUNNING)
+    ctrl = MagicMock()
+    ctrl.logical_bounds = (0, 0, W, H)
+    ctrl.cursor_position = (10.0, 10.0)
+    cap = FakeCapture(screen())
+    ex = DesktopActionExecutor(ctrl, cap, coordinator=coord, runtime_state=rt)
+    yield ex, ctrl, cap, coord, rt
+    ex.close()
+
+
+def click(ex, coord, x=234, y=162, turn="t1"):
+    return ex.execute("click_at", {"x": x, "y": y}, token=coord.make_token(turn_id=turn),
+                      scope=derive_action_scope("click the submit button", turn_id=turn))
+
+
+def test_click_is_withheld_when_target_area_changed(rig):
+    ex, ctrl, cap, coord, _ = rig
+    ex.frame_ledger.record_sent_jpeg(jpeg(screen()))      # what Gemini saw
+    cap.img = screen(popup=(80, 80, 600, 400))            # a dialog appeared before the click
+    res = click(ex, coord)
+    assert res["status"] == "needs_replan" and res["stale_target"] is True
+    ctrl.click.assert_not_called()
+
+
+def test_click_proceeds_when_target_area_unchanged(rig):
+    ex, ctrl, cap, coord, _ = rig
+    ex.frame_ledger.record_sent_jpeg(jpeg(screen()))
+    cap.img = screen(popup=(1000, 600, 1270, 790))        # change elsewhere only
+    res = click(ex, coord)
+    assert res["status"] == "dispatched"
+    ctrl.click.assert_called_once()
+
+
+def test_drag_is_withheld_when_start_area_changed(rig):
+    ex, ctrl, cap, coord, _ = rig
+    ex.frame_ledger.record_sent_jpeg(jpeg(screen()))
+    cap.img = screen(popup=(80, 80, 600, 400))
+    res = ex.execute("drag_mouse", {"start_x": 234, "start_y": 162, "end_x": 700, "end_y": 700},
+                     token=coord.make_token(turn_id="t1"), scope=derive_action_scope("drag it", turn_id="t1"))
+    assert res["status"] == "needs_replan"
+    ctrl.drag.assert_not_called()
+
+
+def test_no_reference_frame_never_blocks(rig):
+    ex, ctrl, cap, coord, _ = rig
+    assert click(ex, coord)["status"] == "dispatched"
+    ctrl.click.assert_called_once()
+
+
+# ---------------------------------------------------------------- Gemini tool responses
+
+def make_live(ex, coord, rt, cap):
+    live = GeminiLiveSessionManager(SkyConfig(), ex, cap, MagicMock(), MagicMock(), coordinator=coord,
+                                    runtime_state=rt, backend_name="x11")
+    live._connected = True
+    live._screen_streaming_enabled = True
+    coord.begin_user_turn(clear_stop=False)
+    return live
+
+
+def run_call(live, name, args, phrase, session_send):
+    live._current_user_utterance = phrase
+    call = SimpleNamespace(id="c1", name=name, args=args)
+    asyncio.run(live._handle_tool_call(SimpleNamespace(send_tool_response=session_send), call))
+
+
+def test_tool_response_carries_a_fresh_screenshot(rig):
+    ex, ctrl, cap, coord, rt = rig
+    live = make_live(ex, coord, rt, cap)
+    sent = []
+
+    async def send(**kw):
+        sent.append(kw["function_responses"][0])
+
+    try:
+        run_call(live, "click_at", {"x": 234, "y": 162}, "click the submit button", send)
+        resp = sent[0]
+        assert resp.response["status"] == "dispatched"
+        assert "screenshot taken after this action" in resp.response["observation"]
+        assert resp.parts and resp.parts[0].inline_data.mime_type == "image/jpeg"
+        assert resp.parts[0].inline_data.data[:2] == b"\xff\xd8"
+        assert cap.fresh_calls >= 1                         # a new frame, not the old one
+        assert ex.frame_ledger.has_reference()              # what the model saw is recorded
+    finally:
+        live._unsub_runtime_state()
+
+
+def test_read_only_tools_get_no_screenshot(rig):
+    ex, ctrl, cap, coord, rt = rig
+    live = make_live(ex, coord, rt, cap)
+    sent = []
+
+    async def send(**kw):
+        sent.append(kw["function_responses"][0])
+
+    try:
+        run_call(live, "desktop_query", {"kind": "windows"}, "what windows are open", send)
+        assert not sent[0].parts
+    finally:
+        live._unsub_runtime_state()
+
+
+def test_rejected_image_parts_fall_back_to_text_and_disable(rig):
+    ex, ctrl, cap, coord, rt = rig
+    live = make_live(ex, coord, rt, cap)
+    sent = []
+
+    async def send(**kw):
+        resp = kw["function_responses"][0]
+        if resp.parts:
+            raise RuntimeError("1007 invalid function_response parts")
+        sent.append(resp)
+
+    try:
+        run_call(live, "click_at", {"x": 234, "y": 162}, "click the submit button", send)
+        assert len(sent) == 1 and sent[0].response["status"] == "dispatched"
+        assert live._tool_frames_supported is False
+    finally:
+        live._unsub_runtime_state()
+
+
+def test_no_screenshot_when_screen_sharing_is_off(rig):
+    ex, ctrl, cap, coord, rt = rig
+    live = make_live(ex, coord, rt, cap)
+    live._screen_streaming_enabled = False
+    sent = []
+
+    async def send(**kw):
+        sent.append(kw["function_responses"][0])
+
+    try:
+        run_call(live, "click_at", {"x": 234, "y": 162}, "click the submit button", send)
+        assert not sent[0].parts
+        assert cap.fresh_calls == 0
+    finally:
+        live._unsub_runtime_state()

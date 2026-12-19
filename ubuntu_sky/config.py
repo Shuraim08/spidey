@@ -112,6 +112,8 @@ class SkyConfig:
     screen_fps: float = 1.0
     max_frame_width: int = 1280
     jpeg_quality: int = 75
+    # Attach a fresh screenshot to each desktop tool result (closed-loop verification).
+    attach_tool_frames: bool = True
 
     # Audio Intelligence (AEC, Noise Suppression, VAD, Barge-In)
     mic_sensitivity: float = 0.55

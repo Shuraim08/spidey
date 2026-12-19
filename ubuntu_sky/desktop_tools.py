@@ -23,6 +23,7 @@ from ubuntu_sky.browser_navigation import NAV_TOOLS, open_target, search_url, we
 from ubuntu_sky.desktop_backend import DesktopInput, ForegroundChanged, ScreenCapture
 from ubuntu_sky.desktop_bridge import DesktopBridgeServer
 from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
+from ubuntu_sky.frame_ledger import FrameLedger
 from ubuntu_sky.intent_router import IntentRouter
 from ubuntu_sky.runtime_state import ControlMode, RuntimeState
 from ubuntu_sky.security import (
@@ -139,6 +140,8 @@ class DesktopActionExecutor:
 
         self._input_ctrl: Optional[DesktopInput] = None
         self._screen_cap: Optional[ScreenCapture] = None
+        # What the model last saw; used to refuse clicks on a screen that changed since.
+        self.frame_ledger = FrameLedger()
         self.input_ctrl = input_ctrl
         self.screen_cap = screen_cap
 
@@ -496,6 +499,34 @@ class DesktopActionExecutor:
         # A changed cursor position between steps is not cancellation or lost consent.
         self._input_surface = before
         return ctrl
+
+    def _stale_target(self, nx: float, ny: float) -> Optional[Dict[str, Any]]:
+        """Refuse a pointer action when the screen around the target changed after the
+        frame the model used to choose it. Returns a needs_replan result, or None to proceed."""
+        cap = self.screen_cap
+        if cap is None or not self.frame_ledger.has_reference():
+            return None
+        frame = None
+        fresh = getattr(cap, "capture_fresh", None)
+        try:
+            frame = fresh(timeout_sec=0.8) if callable(fresh) else cap.get_latest_frame()
+        except Exception:
+            try:
+                frame = cap.get_latest_frame()
+            except Exception:
+                frame = None
+        image = getattr(frame, "image", None) if frame is not None else None
+        check = self.frame_ledger.check_target(nx, ny, image)
+        if check.changed is not True:
+            return None
+        return {
+            "status": "needs_replan",
+            "stale_target": True,
+            "message": (f"The screen around ({nx:.0f}, {ny:.0f}) changed after the frame you used. "
+                        "Nothing was clicked. Look at the fresh screenshot and choose the target again."),
+            "evidence": {"mean_diff": check.mean_diff, "changed_fraction": check.changed_fraction,
+                         "reference_age_s": check.reference_age_s},
+        }
 
     def _norm_to_logical(self, nx: float, ny: float) -> Tuple[float, float]:
         ctrl = self.input_ctrl
@@ -1168,6 +1199,12 @@ class DesktopActionExecutor:
                     if not ok_cons:
                         return {"status": "denied", "message": f"Approval check failed: {cons_msg}"}
 
+                stale = self._stale_target(x, y)
+                if stale is not None:
+                    self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="click",
+                                         summary=f"Click at ({x:.0f}, {y:.0f}) withheld: screen changed",
+                                         status="needs_replan", result={"message": stale["message"]}, nx=x, ny=y)
+                    return stale
                 ctrl = self._require_input(tok)
                 lx, ly = self._norm_to_logical(x, y)
                 summary = f"{button.title()} click ({clicks}x) at ({x:.0f}, {y:.0f})"
@@ -1188,6 +1225,9 @@ class DesktopActionExecutor:
                 sx, sy = float(args["start_x"]), float(args["start_y"])
                 ex, ey = float(args["end_x"]), float(args["end_y"])
                 button = str(args.get("button", "left")).lower()
+                stale = self._stale_target(sx, sy)
+                if stale is not None:
+                    return stale
                 ctrl = self._require_input(tok)
                 lsx, lsy = self._norm_to_logical(sx, sy)
                 lex, ley = self._norm_to_logical(ex, ey)

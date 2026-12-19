@@ -55,6 +55,7 @@ Desktop, Workspace, Browser & Task Rules:
 - ONLY when opening a NEW URL, blank tab, or web search, use a single call to `open_browser_tab`, `open_url`, or `search_web(engine="youtube", query=...)` directly—never focus Chrome, click, type, or press Ctrl+T/Ctrl+L just to open a new URL or tab, so any unrelated active tab stays undisturbed.
 - On needs_replan keep the task, observe fresh state and reacquire its intended target without typing into an unrelated field. If a foreground target is ambiguous, ask for clarification. Ordinary pointer movement and typing do not mean STOP.
 - Copy is verified only when the clipboard actually changed. Paste and typing are only dispatched: look at a fresh frame of the destination before saying it worked. If the user said not to send or submit, never press Enter or a send button; Enter will be refused. Advance a task step only after a verified tool result in this turn.
+- Desktop tool results usually include a screenshot taken right after the action. Use that screenshot, not an earlier frame, to decide whether the action worked and where to click next. If a click returns needs_replan with stale_target, the screen moved under the target: look at the attached screenshot and choose the target again; do not repeat the same coordinates blindly.
 - Wait for tool evidence before announcing success. Report only a verified effect. url_loaded means the requested address loaded, not that results or a video were seen. tab_created means a new tab exists. For dispatched or outcome_unknown tell the user the result is unconfirmed. Never repeat creation, use a GUI fallback, or mark the task complete on uncertainty.
 - Use raw mouse, keyboard, and clipboard tools for interactions that semantic tools cannot perform.
 - Low-level input results marked `dispatched` mean only that the event was sent, not that the requested UI change succeeded. Inspect a fresh screen frame or semantic desktop state after acting; never claim completion until the requested result is visibly or semantically confirmed.
@@ -169,6 +170,10 @@ class GeminiLiveSessionManager:
         self._active_activity_open = False
         self._last_frame_hash: Optional[str] = None
         self._last_frame_sent_at: float = 0.0
+        # Attach a screenshot taken after each action to its tool response, so the model
+        # judges the outcome from the screen as it is now (disabled automatically if rejected).
+        self._tool_frames_supported = bool(getattr(config, "attach_tool_frames", True))
+        self._last_tool_frame_at = 0.0
         self._local_speech_active = False
         self._voice_destination = None
         self._confirmed_destination = None
@@ -507,6 +512,7 @@ class GeminiLiveSessionManager:
                 return
             self._last_frame_hash = digest
         self._last_frame_sent_at = now
+        self.executor.frame_ledger.record_sent_jpeg(jpeg_bytes)
         sgen = self.coordinator.sharing_gen
         if self._loop and self._video_queue:
             self._loop.call_soon_threadsafe(self._enqueue_drop_oldest, self._video_queue, (sgen, jpeg_bytes))
@@ -812,7 +818,17 @@ class GeminiLiveSessionManager:
                 if self.task_manager is not None:
                     self.task_manager.pause_active_task("disconnected")
 
-                if self._client_vad_supported and ("automaticActivityDetection" in msg or "1007" in msg):
+                frame_suspect = (
+                    self._tool_frames_supported
+                    and time.monotonic() - self._last_tool_frame_at < 8.0
+                    and ("1007" in msg or "function_response" in msg.lower() or "parts" in msg.lower())
+                )
+                if frame_suspect:
+                    # The session closed right after a tool response with a screenshot. Assume the
+                    # model/API refused image parts and fall back to text-only tool results.
+                    self._tool_frames_supported = False
+                    log.warning("Disabling screenshots in tool responses after session error: %s", msg[:200])
+                elif self._client_vad_supported and ("automaticActivityDetection" in msg or "1007" in msg):
                     self._client_vad_supported = False
                     log.warning("Model rejected client VAD config; falling back to low-sensitivity server VAD.")
 
@@ -1049,6 +1065,40 @@ class GeminiLiveSessionManager:
                         stamp = self.coordinator.snapshot_generations()
                         asyncio.create_task(self._handle_tool_call(session, call, stamp))
 
+    _NO_FRAME_TOOLS = frozenset({
+        "desktop_query", "browser_query", "find_existing_window", "get_desktop_state",
+        "read_clipboard", "manage_task", "task_control",
+    })
+
+    def _should_attach_tool_frame(self, name: str, result: Dict[str, Any], tok: CancelToken) -> bool:
+        return bool(
+            self._tool_frames_supported
+            and self.screen_cap is not None
+            and self._screen_streaming_enabled
+            and not self.config.local_only_mode
+            and not tok.is_cancelled()
+            and name not in self._NO_FRAME_TOOLS
+            and result.get("status") not in ("denied", "interrupted")
+        )
+
+    def _capture_tool_frame(self) -> Optional[bytes]:
+        """Runs off the event loop: let the UI settle, then take a frame newer than the action."""
+        cap = self.screen_cap
+        if cap is None:
+            return None
+        time.sleep(0.25)
+        fresh = getattr(cap, "capture_fresh", None)
+        try:
+            if callable(fresh):
+                fresh(timeout_sec=1.2)
+            else:
+                time.sleep(0.5)
+            jpeg = cap.get_latest_jpeg(max_width=self.config.max_frame_width, quality=self.config.jpeg_quality)
+        except Exception as exc:
+            log.debug("Post-action frame unavailable: %s", exc)
+            return None
+        return jpeg[0] if jpeg else None
+
     async def _handle_tool_call(self, session: Any, call: Any, stamp=None) -> None:
         """Handles a model tool call on admission with strict generation capture (never implicitly clearing STOP)."""
         call_id = str(getattr(call, "id", "") or "")
@@ -1133,13 +1183,37 @@ class GeminiLiveSessionManager:
         if name != call.name:
             result = {**result, "performedTool": name,
                       "note": "Only the bound navigation was requested. No raw GUI steps. Do not repeat."}
-        fn_resp = types.FunctionResponse(
-            id=call.id,
-            name=call.name,
-            response=result,
-        )
-        with contextlib.suppress(Exception):
+        frame_jpeg = None
+        if self._should_attach_tool_frame(name, result, tok):
+            frame_jpeg = await asyncio.to_thread(self._capture_tool_frame)
+            if frame_jpeg:
+                result = {**result, "observation": (
+                    "A screenshot taken after this action is attached. Judge the outcome from it "
+                    "before telling the user it worked.")}
+            else:
+                result = {**result, "observation": "No fresh screenshot was available. Do not claim a visual result."}
+        fn_kwargs: Dict[str, Any] = {"id": call.id, "name": call.name, "response": result}
+        if frame_jpeg:
+            fn_kwargs["parts"] = [types.FunctionResponsePart(
+                inline_data=types.FunctionResponseBlob(mime_type="image/jpeg", data=frame_jpeg))]
+        fn_resp = types.FunctionResponse(**fn_kwargs)
+        sent = False
+        try:
             await session.send_tool_response(function_responses=[fn_resp])
+            sent = True
+        except Exception as exc:
+            if frame_jpeg:
+                # The model must still get the result even if image parts are refused.
+                self._tool_frames_supported = False
+                log.warning("Tool response with screenshot was rejected (%s); sending text-only results from now on.", exc)
+                with contextlib.suppress(Exception):
+                    await session.send_tool_response(function_responses=[
+                        types.FunctionResponse(id=call.id, name=call.name, response=result)])
+                    sent = True
+        if frame_jpeg and sent:
+            self._last_tool_frame_at = time.monotonic()
+            self.executor.frame_ledger.record_sent_jpeg(frame_jpeg)
+            return
 
         if (
             self.screen_cap is not None
