@@ -5,12 +5,13 @@ from __future__ import annotations
 from datetime import datetime
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ubuntu_sky.audio_io import list_audio_devices
 from ubuntu_sky.config import DEFAULT_VOICE_NAME, SUPPORTED_LIVE_MODELS, SkyConfig
+from ubuntu_sky.desktop_backend import DisplayBackendKind, detect_display_backend
 from ubuntu_sky.energy_core import MiniWaveformBar, SpideyEnergyCore
 from ubuntu_sky.memory_db import MemoryStore
 from ubuntu_sky.theme import DARK_PALETTE, ThemePalette, build_theme_qss, resolve_palette
@@ -832,6 +833,9 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         self.memory = memory
         self.run_cmd = run_cmd
         self._palette: ThemePalette = resolve_palette(cfg.theme_mode)
+        self._backend_label = (
+            "X11" if detect_display_backend().kind is DisplayBackendKind.X11 else "Wayland (limited input)"
+        )
         self._is_connected = False
         self._expanded = False
         self._mode = cfg.interface_mode if cfg.interface_mode in ("pill", "pip", "orb") else "pill"
@@ -878,7 +882,7 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         tbox.setSpacing(1)
         self.title_lbl = QtWidgets.QLabel("SPIDEY", self.pill)
         self.title_lbl.setObjectName("TitleLabel")
-        self.status_lbl = QtWidgets.QLabel("Dormant · Ready", self.pill)
+        self.status_lbl = QtWidgets.QLabel(f"Dormant · {self._backend_label}", self.pill)
         self.status_lbl.setObjectName("StatusLabel")
         self.status_lbl.setMinimumWidth(120)
         self.status_lbl.setMaximumWidth(185)
@@ -989,7 +993,7 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         self.pip_core.clicked.connect(self._on_core_clicked)
         pip_l.addWidget(self.pip_core, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
 
-        self.pip_status_lbl = QtWidgets.QLabel("SPIDEY · Dormant", self.pip_frame)
+        self.pip_status_lbl = QtWidgets.QLabel(f"SPIDEY · {self._backend_label}", self.pip_frame)
         self.pip_status_lbl.setObjectName("StatusLabel")
         self.pip_status_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         pip_l.addWidget(self.pip_status_lbl)
@@ -1063,11 +1067,15 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         cap_l = QtWidgets.QHBoxLayout(self.cap_strip)
         cap_l.setContentsMargins(8, 5, 8, 5)
         cap_l.setSpacing(6)
+        self.backend_badge = QtWidgets.QLabel(self._backend_label, self.cap_strip)
+        self.backend_badge.setObjectName("BackendBadge")
+        self.backend_badge.setStyleSheet("font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 9px; background: rgba(158, 146, 130, 32); border: 1px solid rgba(158, 146, 130, 90);")
+        cap_l.addWidget(self.backend_badge)
         self.cap_pills: Dict[str, QtWidgets.QLabel] = {}
         for key, label in (
             ("gemini", "Gemini"),
+            ("desktop", "Desktop ready"),
             ("mic", "Mic"),
-            ("input", "Input"),
             ("screen", "Screen"),
             ("bridge", "Tab Bridge"),
         ):
@@ -1217,14 +1225,25 @@ class FloatingSkyWindow(QtWidgets.QWidget):
         self._open_settings()
 
     def update_capability_strip(self, caps: Dict[str, Any]) -> None:
-        """Updates the JARVIS x Spider-Man capability pills from CapabilityRegistry."""
+        """Updates the capability pills and backend badge from RuntimeState."""
+        if hasattr(self, "backend_badge"):
+            backend_label = caps.get("backend_label")
+            if backend_label:
+                self._backend_label = str(backend_label)
+                self.backend_badge.setText(self._backend_label)
         if not hasattr(self, "cap_pills"):
             return
+        screen_on = caps.get("screen_sharing") is True or caps.get("screen_sharing") == "ready"
+        desktop_ready = bool(
+            caps.get("desktop_ready")
+            if "desktop_ready" in caps
+            else (caps.get("mouse_input") == "ready" and not caps.get("emergency_stop"))
+        )
         mapping = {
             "gemini": ("Gemini", caps.get("gemini_connection") == "ready", True),
+            "desktop": ("Desktop ready", desktop_ready, True),
             "mic": ("Mic", caps.get("microphone") == "ready", True),
-            "input": ("Input", caps.get("mouse_input") == "ready" and not caps.get("emergency_stop"), True),
-            "screen": ("Screen", caps.get("screen_sharing") == "ready", True),
+            "screen": ("Screen", screen_on, True),
             "bridge": ("Tab Bridge", caps.get("browser_metadata") == "ready", False),
         }
         for key, (label, is_ready, required) in mapping.items():
@@ -1374,8 +1393,11 @@ class FloatingSkyWindow(QtWidgets.QWidget):
     def _on_status_changed(self, state: str, message: str) -> None:
         for core in (self.orb, self.pip_core, self.mini_core):
             core.set_state(state)
-        self.status_lbl.setText(message)
-        self.pip_status_lbl.setText(f"SPIDEY · {state.title()}")
+        display_msg = message
+        if state in ("dormant", "local_only") and self._backend_label not in message:
+            display_msg = f"{message} · {self._backend_label}"
+        self.status_lbl.setText(display_msg)
+        self.pip_status_lbl.setText(f"SPIDEY · {state.title()} · {self._backend_label}")
         self._is_connected = state not in ("dormant", "disconnected", "error")
         self.connect_btn.setText("Sleep" if self._is_connected else "Wake")
 

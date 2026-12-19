@@ -18,6 +18,7 @@ from ubuntu_sky.desktop_backend import DesktopInput, ForegroundChanged, ScreenCa
 from ubuntu_sky.desktop_bridge import DesktopBridgeServer
 from ubuntu_sky.desktop_state import resolve_launchable_desktop_id
 from ubuntu_sky.intent_router import IntentRouter
+from ubuntu_sky.runtime_state import ControlMode, RuntimeState
 from ubuntu_sky.security import (
     ActionScope,
     ActionScopeKind,
@@ -86,8 +87,9 @@ class DesktopActionExecutor:
         coordinator: Optional[GenerationCoordinator] = None,
         approvals: Optional[ApprovalStore] = None,
         mutation_queue: Optional[MutationQueue] = None,
-        allow_desktop_control: bool = True,
-        allow_browser_bridge: bool = True,
+        runtime_state: Optional[RuntimeState] = None,
+        allow_desktop_control: Optional[bool] = None,
+        allow_browser_bridge: Optional[bool] = None,
         allow_legacy_terminal_tool: bool = False,
         require_confirm_consequential: bool = True,
         action_speed: str = "balanced",
@@ -100,23 +102,50 @@ class DesktopActionExecutor:
         clipboard_write: Optional[Callable[[str], None]] = None,
         screen_bounds: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
-        self.input_ctrl = input_ctrl
-        self.screen_cap = screen_cap
         self.task_manager = task_manager
         self.coordinator = coordinator or GenerationCoordinator()
         self.approvals = approvals or ApprovalStore()
         self.bridge = bridge or DesktopBridgeServer()
+        if runtime_state is not None:
+            self.runtime_state = runtime_state
+        elif router is not None:
+            self.runtime_state = router.runtime_state
+        else:
+            self.runtime_state = RuntimeState(
+                coordinator=self.coordinator,
+                desktop_control_consent=(True if allow_desktop_control is None else bool(allow_desktop_control)),
+                browser_bridge_consent=(True if allow_browser_bridge is None else bool(allow_browser_bridge)),
+                input_ready=(input_ctrl is not None),
+                screen_ready=(screen_cap is not None),
+                window_service_ready=True,
+                workspace_service_ready=True,
+                mode=(ControlMode.STOPPED if self.coordinator.stopped else ControlMode.RUNNING),
+            )
+        if runtime_state is not None or router is not None:
+            if allow_desktop_control is not None:
+                if allow_desktop_control:
+                    self.runtime_state.grant("desktop_input")
+                else:
+                    self.runtime_state.revoke("desktop_input")
+            if allow_browser_bridge is not None:
+                if allow_browser_bridge:
+                    self.runtime_state.grant("browser_bridge")
+                else:
+                    self.runtime_state.revoke("browser_bridge")
+
         self.router = router or IntentRouter(
             self.bridge,
             self.coordinator,
             task_manager=task_manager,
-            allow_desktop_control=allow_desktop_control,
-            allow_browser_bridge=allow_browser_bridge,
+            runtime_state=self.runtime_state,
         )
         self.mutation_queue = mutation_queue or MutationQueue(self.coordinator, maxsize=16)
 
-        self._allow_desktop_control = allow_desktop_control
-        self._allow_browser_bridge = allow_browser_bridge
+        self._input_ctrl: Optional[DesktopInput] = None
+        self._screen_cap: Optional[ScreenCapture] = None
+        self.input_ctrl = input_ctrl
+        self.screen_cap = screen_cap
+
         self.allow_legacy_terminal_tool = allow_legacy_terminal_tool
         self.require_confirm_consequential = require_confirm_consequential
         self.action_speed = action_speed if action_speed in SPEED_PROFILES else "balanced"
@@ -138,26 +167,53 @@ class DesktopActionExecutor:
         self.is_temporary: Callable[[], bool] = is_temporary or (lambda: False)
 
     @property
+    def input_ctrl(self) -> Optional[DesktopInput]:
+        return self._input_ctrl
+
+    @input_ctrl.setter
+    def input_ctrl(self, ctrl: Optional[DesktopInput]) -> None:
+        self._input_ctrl = ctrl
+        self.runtime_state.set_ready(
+            input_ready=(ctrl is not None),
+            input_reason="ready" if ctrl is not None else "The active desktop input controller is not connected.",
+        )
+
+    @property
+    def screen_cap(self) -> Optional[ScreenCapture]:
+        return self._screen_cap
+
+    @screen_cap.setter
+    def screen_cap(self, cap: Optional[ScreenCapture]) -> None:
+        self._screen_cap = cap
+        self.runtime_state.set_ready(
+            screen_ready=(cap is not None),
+            screen_reason="ready" if cap is not None else "Screen capture is inactive.",
+        )
+
+    @property
     def allow_desktop_control(self) -> bool:
-        return self._allow_desktop_control
+        return self.runtime_state.snapshot().desktop_control_consent
 
     @allow_desktop_control.setter
     def allow_desktop_control(self, enabled: bool) -> None:
-        self._allow_desktop_control = bool(enabled)
-        self.router.allow_desktop_control = bool(enabled)
-        if not enabled:
+        if enabled:
+            self.runtime_state.grant("desktop_input")
+        else:
+            self.runtime_state.revoke("desktop_input")
             self.coordinator.trigger_stop("desktop_control_disabled")
             self.mutation_queue.cancel_and_drain("desktop_control_disabled")
             self.approvals.revoke_all()
 
     @property
     def allow_browser_bridge(self) -> bool:
-        return self._allow_browser_bridge
+        return self.runtime_state.snapshot().browser_bridge_consent
 
     @allow_browser_bridge.setter
     def allow_browser_bridge(self, enabled: bool) -> None:
-        self._allow_browser_bridge = bool(enabled)
-        self.router.allow_browser_bridge = bool(enabled)
+        if enabled:
+            self.runtime_state.grant("browser_bridge")
+        else:
+            self.runtime_state.revoke("browser_bridge")
 
     def set_turn_context(self, turn_id: str, scope: Optional[ActionScope]) -> None:
         self._active_turn_id = turn_id
@@ -170,7 +226,7 @@ class DesktopActionExecutor:
     def interrupt(self, reason: str = "interrupted") -> None:
         """Signals immediate cancellation without deleting unfinished tasks."""
         self.cancel_event.set()
-        self.coordinator.trigger_stop(reason)
+        self.runtime_state.stop(reason)
         self.mutation_queue.cancel_and_drain(reason)
         self.approvals.revoke_all()
         if self.input_ctrl is not None and hasattr(self.input_ctrl, "release_all"):
@@ -187,7 +243,7 @@ class DesktopActionExecutor:
     def clear_interrupt(self) -> None:
         """Explicitly re-arms after stop ONLY when initiated by explicit user command/session start."""
         self.cancel_event.clear()
-        self.coordinator.clear_stop_explicit()
+        self.runtime_state.resume(by_user=True)
         if self.input_ctrl is not None and hasattr(self.input_ctrl, "clear_cancellation"):
             try:
                 self.input_ctrl.clear_cancellation()
@@ -389,13 +445,16 @@ class DesktopActionExecutor:
         return snap.epoch, win.id, win.has_modal, active_tab, win.title if browser else None
 
     def _require_input(self, token: CancelToken) -> DesktopInput:
-        if not self.allow_desktop_control:
+        s = self.runtime_state.snapshot()
+        if not s.desktop_control_consent:
             raise PermissionError("Desktop control is disabled by user consent settings.")
-        if token.is_cancelled() or self.cancel_event.is_set():
-            raise InterruptedError("Action interrupted by stop or superseded generation.")
+        if s.session_locked:
+            raise PermissionError("Desktop session is locked.")
+        if token.is_cancelled() or self.cancel_event.is_set() or s.mode != ControlMode.RUNNING:
+            raise InterruptedError(s.stop_reason or "Action interrupted by stop or superseded generation.")
         ctrl = self.input_ctrl
-        if ctrl is None:
-            raise RuntimeError("The active desktop input controller is not connected.")
+        if ctrl is None or not s.input_ready:
+            raise RuntimeError(s.input_reason or "The active desktop input controller is not connected.")
         before = self._surface(token)
         prior = self._input_surface
         if prior is not None and before != prior:

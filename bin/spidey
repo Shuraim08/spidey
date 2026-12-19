@@ -137,6 +137,18 @@ def main() -> int:
             },
             "runtime": live_status or {"running": False, "state": "offline"},
         }
+        backend_kind = (live_status or {}).get("display_backend") or os.environ.get("XDG_SESSION_TYPE", "unknown").lower()
+        if backend_kind == "unknown":
+            if os.environ.get("WAYLAND_DISPLAY"):
+                backend_kind = "wayland"
+            elif os.environ.get("DISPLAY"):
+                backend_kind = "x11"
+        backend_line = (
+            "Backend: X11"
+            if backend_kind == "x11"
+            else ("Backend: Wayland (limited input)" if backend_kind == "wayland" else f"Backend: {backend_kind}")
+        )
+        print(backend_line)
         print(json.dumps(report, indent=2))
         return 0
 

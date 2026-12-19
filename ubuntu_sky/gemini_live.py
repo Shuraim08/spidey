@@ -24,6 +24,7 @@ from ubuntu_sky.conversation_manager import ConversationTurnManager, TurnIntent
 from ubuntu_sky.desktop_backend import ScreenCapture
 from ubuntu_sky.desktop_tools import DesktopActionExecutor, build_tool_declarations
 from ubuntu_sky.intent_router import derive_action_scope
+from ubuntu_sky.runtime_state import RuntimeState
 from ubuntu_sky.security import ActionScopeKind, CancelToken, GenerationCoordinator, MutationQueue
 from ubuntu_sky.task_manager import PersistentTaskManager
 
@@ -101,6 +102,7 @@ class GeminiLiveSessionManager:
         context_manager: Optional[ContextManager] = None,
         task_manager: Optional[PersistentTaskManager] = None,
         memory_context_provider: Optional[Callable[[str], str]] = None,
+        runtime_state: Optional[RuntimeState] = None,
         capabilities: Optional[Any] = None,
         on_status: Optional[Callable[[str, str], None]] = None,
         on_transcript: Optional[Callable[[str, str], None]] = None,
@@ -129,7 +131,13 @@ class GeminiLiveSessionManager:
         self.context_manager = context_manager
         self.task_manager = task_manager
         self.memory_context_provider = memory_context_provider
-        self.capabilities = capabilities
+        self.runtime_state: RuntimeState = (
+            runtime_state
+            or (capabilities if isinstance(capabilities, RuntimeState) else None)
+            or getattr(executor, "runtime_state", None)
+            or RuntimeState(display_backend=(backend_name if backend_name != "unknown" else "x11"), coordinator=self.coordinator)
+        )
+        self.capabilities = self.runtime_state
 
         self.on_status = on_status
         self.on_transcript = on_transcript
@@ -179,6 +187,10 @@ class GeminiLiveSessionManager:
         self._budget_alert_sent = False
 
         self.executor.on_frame_refresh = lambda jpg: self.push_video_frame(jpg, force=True)
+        self._cap_notify_lock = threading.Lock()
+        self._cap_notify_timer: Optional[threading.Timer] = None
+        self._last_sent_cap_summary: str = ""
+        self._unsub_runtime_state = self.runtime_state.subscribe(self._on_runtime_state_changed)
 
     @property
     def is_connected(self) -> bool:
@@ -195,6 +207,7 @@ class GeminiLiveSessionManager:
 
     def set_screen_streaming(self, enabled: bool) -> None:
         self._screen_streaming_enabled = bool(enabled)
+        self.runtime_state.set_ready(screen_sharing_active=bool(enabled and self.screen_cap is not None))
         if not self._screen_streaming_enabled:
             self.coordinator.bump_sharing()
             self._last_frame_hash = None
@@ -203,6 +216,7 @@ class GeminiLiveSessionManager:
 
     def set_mic_muted(self, muted: bool) -> None:
         self._mic_muted = bool(muted)
+        self.runtime_state.set_ready(mic_ready=(not self._mic_muted and self._connected))
         if self._mic_muted and self._loop and self._audio_queue:
             self._loop.call_soon_threadsafe(self._drain_audio_preserving_end)
 
@@ -226,6 +240,13 @@ class GeminiLiveSessionManager:
 
     def stop(self) -> None:
         self._stop_requested.set()
+        with self._cap_notify_lock:
+            if self._cap_notify_timer is not None:
+                self._cap_notify_timer.cancel()
+                self._cap_notify_timer = None
+        if getattr(self, "_unsub_runtime_state", None):
+            with contextlib.suppress(Exception):
+                self._unsub_runtime_state()
         self.coordinator.bump_session("live_stop")
         self.mutation_queue.cancel_and_drain("live_stop")
         self.executor.interrupt("live_stop")
@@ -235,11 +256,12 @@ class GeminiLiveSessionManager:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
         self._connected = False
+        self.runtime_state.set_ready(gemini_connected=False, mic_ready=False, screen_sharing_active=False)
 
     def emergency_stop(self) -> None:
         """Direct high-priority STOP outside MutationQueue: bumps cancel_gen, suppresses audio, wakes confirm dialogs."""
-        cgen = self.coordinator.trigger_stop("emergency_stop")
-        self._suppressed_cancel_gen = cgen
+        snap = self.runtime_state.stop("emergency_stop")
+        self._suppressed_cancel_gen = snap.cancel_gen
         self._suppress_model_audio_until = time.monotonic() + 30.0
         self.mutation_queue.cancel_and_drain("emergency_stop")
         self.executor.interrupt("emergency_stop")
@@ -540,42 +562,37 @@ class GeminiLiveSessionManager:
         if self.on_error is not None:
             self.on_error(message)
 
-    def _runtime_capability_summary(self) -> str:
-        input_available = bool(self.executor.allow_desktop_control and self.executor.input_ctrl is not None
-                               and not self.coordinator.stopped and not self.executor.cancel_event.is_set())
-        screen_active = bool(self._screen_streaming_enabled and self.screen_cap is not None)
-        window_available = bool(
-            self.executor.bridge.desktop_connected or self.executor.router.native_desktop is not None
-        )
-        browser_available = bool(self.executor.allow_browser_bridge and self.executor.bridge.browser_connected)
-        clipboard_available = bool(
-            self.executor.clipboard_read
-            or (
-                self.backend_name == "wayland"
-                and shutil.which("wl-paste")
-                and shutil.which("wl-copy")
-            )
-        )
-        return (
-            "Active Desktop Runtime:\n"
-            f"- Display backend: {self.backend_name}.\n"
-            f"- Desktop input: {'authorized and connected' if input_available else 'unavailable or disabled'}.\n"
-            f"- Screen sharing: {'enabled by the user' if screen_active else 'disabled; do not capture or transmit screen content'}.\n"
-            f"- Window/workspace management: {'available (' + ('GNOME Shell bridge' if self.executor.bridge.desktop_connected else 'native ' + self.backend_name) + ')' if window_available else 'desktop window service unavailable'}.\n"
-            f"- Chrome tab bridge: {'connected' if browser_available else 'optional/disconnected (use authorized URL tools for new addresses)'}.\n"
-            f"- Clipboard: {'available for explicit user-requested operations' if clipboard_available else 'unavailable'}."
-        )
+    def _on_runtime_state_changed(self, _snap: Any) -> None:
+        if not self._connected or self._stop_requested.is_set() or not self._loop or not self._text_queue:
+            return
+        summary = self.runtime_state.render_capability_summary()
+        with self._cap_notify_lock:
+            if summary == self._last_sent_cap_summary:
+                return
+            if self._cap_notify_timer is not None:
+                self._cap_notify_timer.cancel()
+            self._cap_notify_timer = threading.Timer(0.35, self.notify_capabilities_changed)
+            self._cap_notify_timer.daemon = True
+            self._cap_notify_timer.start()
 
     def notify_capabilities_changed(self) -> None:
         """Pushes updated runtime capabilities to the active Live session when toggles/bridges change."""
         if not self._connected or self._stop_requested.is_set() or not self._loop or not self._text_queue:
             return
-        msg = f"[Runtime Capability Update]\n{self._runtime_capability_summary()}"
+        summary = self.runtime_state.render_capability_summary()
+        with self._cap_notify_lock:
+            if summary == self._last_sent_cap_summary:
+                return
+            self._last_sent_cap_summary = summary
+        msg = f"[Runtime Capability Update]\n{summary}"
         self._loop.call_soon_threadsafe(self._enqueue_drop_oldest, self._text_queue, msg)
 
     def _build_system_instruction(self) -> str:
         prompt = SPIDEY_SYSTEM_PROMPT
-        prompt += f"\n\n{self._runtime_capability_summary()}\n"
+        summary = self.runtime_state.render_capability_summary()
+        with self._cap_notify_lock:
+            self._last_sent_cap_summary = summary
+        prompt += f"\n\n{summary}\n"
         if self.context_manager is not None:
             ctx_block = self.context_manager.build_system_context_block()
             if ctx_block:
@@ -664,7 +681,10 @@ class GeminiLiveSessionManager:
     async def _restore_context_on_connect(self, session: Any) -> None:
         if self.context_manager is None:
             return
-        cap_msg = f"[Active Runtime Capabilities]\n{self._runtime_capability_summary()}"
+        summary = self.runtime_state.render_capability_summary()
+        with self._cap_notify_lock:
+            self._last_sent_cap_summary = summary
+        cap_msg = f"[Active Runtime Capabilities]\n{summary}"
         if self._reconnect_count > 0 and self._resumption_handle:
             partial = self.context_manager.peek_interrupted_partial()
             if not partial:
@@ -705,6 +725,11 @@ class GeminiLiveSessionManager:
                 async with client.aio.live.connect(model=model, config=live_cfg) as session:
                     self._session = session
                     self._connected = True
+                    self.runtime_state.set_ready(
+                        gemini_connected=True,
+                        mic_ready=not self._mic_muted,
+                        screen_sharing_active=bool(self._screen_streaming_enabled and self.screen_cap is not None),
+                    )
                     self._session_started_mono = time.monotonic()
                     self._budget_alert_sent = False
                     backoff = 1.0
@@ -733,6 +758,7 @@ class GeminiLiveSessionManager:
                 break
             except Exception as exc:
                 self._connected = False
+                self.runtime_state.set_ready(gemini_connected=False, mic_ready=False)
                 if self._session_started_mono is not None:
                     self._total_connected_sec += time.monotonic() - self._session_started_mono
                     self._session_started_mono = None
@@ -759,6 +785,7 @@ class GeminiLiveSessionManager:
                 backoff = min(15.0, backoff * 2.0)
             finally:
                 self._connected = False
+                self.runtime_state.set_ready(gemini_connected=False, mic_ready=False)
                 if self._session_started_mono is not None:
                     self._total_connected_sec += time.monotonic() - self._session_started_mono
                     self._session_started_mono = None

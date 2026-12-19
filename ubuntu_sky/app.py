@@ -41,6 +41,7 @@ from ubuntu_sky.desktop_tools import DesktopActionExecutor
 from ubuntu_sky.gemini_live import GeminiLiveSessionManager
 from ubuntu_sky.intent_router import IntentRouter, derive_action_scope
 from ubuntu_sky.memory_db import MemoryStore
+from ubuntu_sky.runtime_state import ControlMode, RuntimeState
 from ubuntu_sky.security import (
     ActionScopeKind,
     ApprovalStore,
@@ -263,9 +264,19 @@ class SpideyApp(QtCore.QObject):
             adaptive_eot=self.cfg.adaptive_eot_enabled,
         )
 
-        # Shared Phase 3 security, execution generation, approval, and desktop/browser bridge primitives
+        # Shared Phase 3/Consolidation security, execution generation, approval, and single runtime state authority
         self.coordinator = GenerationCoordinator()
-        self.capabilities = CapabilityRegistry(display_backend=self.display_info.kind.value)
+        self.runtime_state = RuntimeState(
+            self.display_info.kind.value,
+            coordinator=self.coordinator,
+            desktop_control_consent=bool(self.cfg.allow_desktop_control),
+            screen_sharing_consent=bool(self.cfg.screen_stream_on_start),
+            browser_bridge_consent=bool(self.cfg.allow_browser_bridge),
+            window_service_ready=bool(self.x11_window_manager is not None),
+            workspace_service_ready=bool(self.x11_window_manager is not None),
+            mode=ControlMode.RUNNING,
+        )
+        self.capabilities = self.runtime_state
         self.approvals = ApprovalStore()
         self.mutation_queue = MutationQueue(self.coordinator, maxsize=16)
         self.desktop_state = DesktopStateCache()
@@ -282,9 +293,8 @@ class SpideyApp(QtCore.QObject):
             self.desktop_bridge,
             self.coordinator,
             task_manager=self.task_manager,
-            allow_desktop_control=self.cfg.allow_desktop_control,
-            allow_browser_bridge=self.cfg.allow_browser_bridge,
             native_desktop=self.x11_window_manager,
+            runtime_state=self.runtime_state,
         )
 
         # Startup 15-day rolling retention cleanup & unfinished task checkpoint recovery
@@ -398,8 +408,7 @@ class SpideyApp(QtCore.QObject):
             coordinator=self.coordinator,
             approvals=self.approvals,
             mutation_queue=self.mutation_queue,
-            allow_desktop_control=self.cfg.allow_desktop_control,
-            allow_browser_bridge=self.cfg.allow_browser_bridge,
+            runtime_state=self.runtime_state,
             allow_legacy_terminal_tool=self.cfg.allow_legacy_terminal_tool,
             require_confirm_consequential=self.cfg.require_confirm_consequential,
             action_speed=self.cfg.action_speed,
@@ -485,9 +494,10 @@ class SpideyApp(QtCore.QObject):
                 self.clipboard_broker.restore(snapshot)
 
     def _on_desktop_snapshot(self, snap: DesktopSnapshot) -> None:
+        self.runtime_state.set_ready(session_locked=bool(snap.locked))
         if snap.locked and not self._last_locked:
             self._last_locked = True
-            self.coordinator.trigger_stop("screen_locked")
+            self.runtime_state.stop("screen_locked")
             self.mutation_queue.cancel_and_drain("screen_locked")
             if self.executor:
                 self.executor.interrupt("screen_locked")
@@ -497,26 +507,25 @@ class SpideyApp(QtCore.QObject):
 
     def _sync_capabilities(self, running: bool = True) -> None:
         active_task = self.task_manager.get_active_task() if self.task_manager else None
-        self.capabilities.update(
+        win_ready = bool(self.desktop_bridge.desktop_connected or self.x11_window_manager is not None)
+        self.runtime_state.set_ready(
             display_backend=self.display_info.kind.value,
-            saved_desktop_consent=bool(self.cfg.allow_desktop_control),
-            saved_screen_consent=bool(self.cfg.screen_stream_on_start),
-            active_session=CapabilityState.READY if (running and self.live is not None) else CapabilityState.PAUSED,
-            screen_capture=CapabilityState.READY if self.screen_cap is not None else CapabilityState.PAUSED,
-            screen_sharing=CapabilityState.READY if (self.screen_cap and self.window.screen_btn.isChecked()) else CapabilityState.PAUSED,
-            mouse_input=CapabilityState.READY if (self.executor and self.executor.allow_desktop_control and self.input_ctrl) else CapabilityState.PAUSED,
-            keyboard_input=CapabilityState.READY if (self.executor and self.executor.allow_desktop_control and self.input_ctrl) else CapabilityState.PAUSED,
-            window_management=CapabilityState.READY if (self.desktop_bridge.desktop_connected or self.x11_window_manager is not None) else CapabilityState.UNAVAILABLE,
-            workspace_management=CapabilityState.READY if (self.desktop_bridge.desktop_connected or self.x11_window_manager is not None) else CapabilityState.UNAVAILABLE,
-            browser_metadata=CapabilityState.READY if self.desktop_bridge.browser_connected else CapabilityState.UNAVAILABLE,
-            gemini_connection=CapabilityState.READY if (self.live and self.live.is_connected) else CapabilityState.PAUSED,
-            microphone=CapabilityState.READY if (self.mic and self.window.mic_btn.isChecked()) else CapabilityState.PAUSED,
-            emergency_stop=bool(self.coordinator.stopped),
+            input_ready=bool(self.input_ctrl is not None),
+            input_reason="ready" if self.input_ctrl is not None else "session inactive",
+            screen_ready=bool(self.screen_cap is not None),
+            screen_reason="ready" if self.screen_cap is not None else "session inactive",
+            screen_sharing_active=bool(self.screen_cap is not None and self.window.screen_btn.isChecked()),
+            window_service_ready=win_ready,
+            workspace_service_ready=win_ready,
+            browser_bridge_ready=bool(self.desktop_bridge.browser_connected),
+            gemini_connected=bool(running and self.live is not None and self.live.is_connected),
+            mic_ready=bool(running and self.mic is not None and self.window.mic_btn.isChecked()),
             active_task_id=active_task.task_id if active_task else None,
         )
 
     def _write_state_file(self, running: bool = True) -> None:
         self._sync_capabilities(running=running)
+        caps = self.runtime_state.to_dict()
         payload = {
             "running": running,
             "pid": os.getpid() if running else None,
@@ -525,10 +534,12 @@ class SpideyApp(QtCore.QObject):
             "mode": self.window._mode if running else "pill",
             "model": self.cfg.model,
             "local_only": self.cfg.local_only_mode,
-            "display_backend": self.display_info.kind.value,
-            "desktop_control": bool(self.executor and self.executor.allow_desktop_control and self.input_ctrl),
-            "screen_sharing": bool(self.screen_cap and self.window.screen_btn.isChecked()),
-            "capabilities": self.capabilities.to_dict(),
+            "display_backend": caps["display_backend"],
+            "backend_label": caps["backend_label"],
+            "desktop_ready": caps["desktop_ready"],
+            "desktop_control": caps["desktop_control"],
+            "screen_sharing": caps["screen_sharing"],
+            "capabilities": caps,
             "ts": time.time(),
         }
         try:
@@ -603,6 +614,8 @@ class SpideyApp(QtCore.QObject):
         raw = cmd.strip()
         lower = raw.lower()
         if lower in ("status", "ping"):
+            self._sync_capabilities(running=True)
+            caps = self.runtime_state.to_dict()
             return json.dumps(
                 {
                     "running": True,
@@ -612,16 +625,20 @@ class SpideyApp(QtCore.QObject):
                     "mode": self.window._mode,
                     "model": self.cfg.model,
                     "local_only": self.cfg.local_only_mode,
-                    "display_backend": self.display_info.kind.value,
-                    "desktop_control": bool(self.executor and self.executor.allow_desktop_control and self.input_ctrl),
-                    "screen_sharing": bool(self.screen_cap and self.window.screen_btn.isChecked()),
+                    "display_backend": caps["display_backend"],
+                    "backend_label": caps["backend_label"],
+                    "desktop_ready": caps["desktop_ready"],
+                    "desktop_control": caps["desktop_control"],
+                    "screen_sharing": caps["screen_sharing"],
                     "desktop_bridge": self.desktop_bridge.desktop_connected,
                     "browser_bridge": self.desktop_bridge.browser_connected,
+                    "capabilities": caps,
                 }
             )
         if lower.startswith("local:"):
             # Plain direct local desktop command (works offline without Gemini/mic/capture)
             query = raw.split(":", 1)[1].strip()
+            self.runtime_state.resume(by_user=True)
             turn_id = self.coordinator.begin_user_turn(clear_stop=True)
             scope = derive_action_scope(query, turn_id=turn_id)
             tok = self.coordinator.make_token(turn_id=turn_id, timeout_sec=3.0)
@@ -840,9 +857,14 @@ class SpideyApp(QtCore.QObject):
             if self.display_info.kind is DisplayBackendKind.X11:
                 self.cfg.x11_control_consent = consent.chk_control.isChecked()
             self.cfg.save()
+            if self.cfg.allow_desktop_control:
+                self.runtime_state.grant("desktop_input")
+            else:
+                self.runtime_state.revoke("desktop_input")
             self.window.ctrl_btn.setChecked(self.cfg.allow_desktop_control)
 
         self._stop_dormant_listener()
+        self.runtime_state.resume(by_user=True)
         self.bridge.status_changed.emit("connecting", "Preparing session...")
         self.qt_app.processEvents()
 
@@ -984,7 +1006,7 @@ class SpideyApp(QtCore.QObject):
                 context_manager=self.context_manager,
                 task_manager=self.task_manager,
                 memory_context_provider=self.memory.retrieve_relevant_context,
-                capabilities=self.capabilities,
+                runtime_state=self.runtime_state,
                 on_status=lambda st, msg: self.bridge.status_changed.emit(st, msg),
                 on_transcript=lambda r, t: self.bridge.transcript_received.emit(r, t),
                 on_mic_level=lambda l: self.bridge.mic_level_changed.emit(l),
@@ -1013,6 +1035,7 @@ class SpideyApp(QtCore.QObject):
             mic.start()
             live.set_mic_muted(not self.window.mic_btn.isChecked())
             live.set_screen_streaming(want_screencast and screen_cap is not None)
+            self._sync_capabilities(running=True)
             live.start()
             if want_screencast and screen_cap is not None:
                 self._preview_timer.start(1000)
@@ -1122,6 +1145,10 @@ class SpideyApp(QtCore.QObject):
     def _on_screen_toggled(self, enabled: bool) -> None:
         self.cfg.screen_stream_on_start = bool(enabled)
         self.cfg.save()
+        if enabled:
+            self.runtime_state.grant("screen_sharing")
+        else:
+            self.runtime_state.revoke("screen_sharing")
         if self.live is not None:
             self.live.set_screen_streaming(enabled)
         if not enabled:
@@ -1132,8 +1159,7 @@ class SpideyApp(QtCore.QObject):
                 self.screen_cap = None
             if self.executor is not None:
                 self.executor.screen_cap = None
-            if self.live is not None and hasattr(self.live, "notify_capabilities_changed"):
-                self.live.notify_capabilities_changed()
+            self.runtime_state.set_ready(screen_ready=False, screen_sharing_active=False, screen_reason="disabled")
         else:
             if self.live is not None and self.screen_cap is None:
                 try:
@@ -1160,15 +1186,17 @@ class SpideyApp(QtCore.QObject):
                         self.executor.stream_to_logical = mapper
                     self.live.screen_cap = self.screen_cap
                     self.live.set_screen_streaming(True)
-                    if hasattr(self.live, "notify_capabilities_changed"):
-                        self.live.notify_capabilities_changed()
+                    self.runtime_state.set_ready(screen_ready=True, screen_sharing_active=True, screen_reason="ready")
                     self._preview_timer.start(1000)
                 except Exception as exc:
                     self.log.exception("Could not enable screen sharing.")
+                    self.runtime_state.revoke("screen_sharing")
+                    self.runtime_state.set_ready(screen_ready=False, screen_sharing_active=False, screen_reason=str(exc))
                     self.bridge.error_received.emit(f"Screen sharing could not start: {exc}")
                     if self.live:
                         self.live.set_screen_streaming(False)
                     self.window.screen_btn.setChecked(False)
+        self._write_state_file(running=True)
 
     @QtCore.Slot(bool)
     def _on_control_toggled(self, enabled: bool) -> None:
@@ -1176,22 +1204,30 @@ class SpideyApp(QtCore.QObject):
         if self.display_info.kind is DisplayBackendKind.X11 and enabled:
             self.cfg.x11_control_consent = True
         self.cfg.save()
-        self.router.allow_desktop_control = enabled
-        if self.executor is not None:
-            self.executor.allow_desktop_control = enabled
+        if enabled:
+            self.runtime_state.grant("desktop_input")
+        else:
+            self.runtime_state.revoke("desktop_input")
+            self.coordinator.trigger_stop("desktop_control_disabled")
+            self.mutation_queue.cancel_and_drain("desktop_control_disabled")
+            self.approvals.revoke_all()
         if self.display_info.kind is not DisplayBackendKind.X11 or self.live is None:
+            self._write_state_file(running=True)
             return
         if enabled and self.input_ctrl is None:
             try:
                 input_ctrl = self._new_x11_input()
                 self.input_ctrl = input_ctrl
-                self.executor.input_ctrl = input_ctrl
-                self.executor.clear_interrupt()
+                if self.executor is not None:
+                    self.executor.input_ctrl = input_ctrl
+                    self.executor.clear_interrupt()
+                else:
+                    self.runtime_state.set_ready(input_ready=True, input_reason="ready")
             except Exception as exc:
                 self.log.exception("Could not enable X11 desktop input.")
                 self.cfg.allow_desktop_control = False
-                self.router.allow_desktop_control = False
-                self.executor.allow_desktop_control = False
+                self.runtime_state.revoke("desktop_input")
+                self.runtime_state.set_ready(input_ready=False, input_reason=str(exc))
                 self.bridge.error_received.emit(f"Desktop control could not start: {exc}")
                 self.window.ctrl_btn.setChecked(False)
         elif not enabled and self.input_ctrl is not None:
@@ -1199,8 +1235,8 @@ class SpideyApp(QtCore.QObject):
             self.input_ctrl = None
             if self.executor is not None:
                 self.executor.input_ctrl = None
-        if self.live is not None and hasattr(self.live, "notify_capabilities_changed"):
-            self.live.notify_capabilities_changed()
+            self.runtime_state.set_ready(input_ready=False, input_reason="Desktop control disabled")
+        self._write_state_file(running=True)
 
     @QtCore.Slot()
     def _on_emergency_stop(self) -> None:
@@ -1300,9 +1336,11 @@ class SpideyApp(QtCore.QObject):
         self.sfx.volume = self.cfg.sfx_volume
         self.wake_detector.set_sensitivity(self.cfg.wake_word_sensitivity)
         self._on_control_toggled(self.cfg.allow_desktop_control)
-        self.router.allow_browser_bridge = self.cfg.allow_browser_bridge
+        if self.cfg.allow_browser_bridge:
+            self.runtime_state.grant("browser_bridge")
+        else:
+            self.runtime_state.revoke("browser_bridge")
         if self.executor is not None:
-            self.executor.allow_browser_bridge = self.cfg.allow_browser_bridge
             self.executor.require_confirm_consequential = self.cfg.require_confirm_consequential
             self.executor.action_speed = self.cfg.action_speed
             self.executor.set_local_only(self.cfg.local_only_mode)
@@ -1321,7 +1359,7 @@ class SpideyApp(QtCore.QObject):
     def sleep_session(self, play_chime: bool = True) -> None:
         self._preview_timer.stop()
         self._inactivity_timer.stop()
-        self.coordinator.trigger_stop("sleep_session")
+        self.runtime_state.stop("sleep_session")
         self.mutation_queue.cancel_and_drain("sleep_session")
         self.approvals.revoke_all()
         if play_chime and self.speaker is not None:
@@ -1347,6 +1385,15 @@ class SpideyApp(QtCore.QObject):
         if self.portal is not None:
             self.portal.close()
             self.portal = None
+        self.runtime_state.set_ready(
+            input_ready=False,
+            input_reason="session inactive",
+            screen_ready=False,
+            screen_reason="session inactive",
+            screen_sharing_active=False,
+            gemini_connected=False,
+            mic_ready=False,
+        )
         self.executor = self._make_executor(input_ctrl=None, screen_cap=None)
         self._start_dormant_listener()
 
