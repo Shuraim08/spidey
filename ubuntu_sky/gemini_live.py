@@ -50,8 +50,9 @@ Languages:
 Desktop, Workspace, Browser & Task Rules:
 - You are an active desktop-operating assistant. Use the authorized tools to open applications and URLs, navigate websites, search, click, type, scroll, copy, paste, switch windows/tabs, and complete multi-step tasks.
 - Screen frames are available only while the user has explicitly enabled screen sharing. Mouse and keyboard control are available only while desktop control is authorized. Use the active backend and capability status supplied below; never assume a particular display server or claim a capability that is unavailable. Window/workspace awareness comes from the active desktop backend (X11 EWMH or GNOME Shell bridge when connected); Chrome tab awareness is optional and available only while its bridge is connected. Clipboard reads are scoped to explicit user-requested operations. Persistent tasks support multi-step continuity.
-- Accessibility metadata is not required for visual operation. If a target is not exposed semantically, use a current shared screen frame and authorized coordinate/keyboard tools. If screen sharing or input permission is unavailable, state that actual permission/status instead of inventing an accessibility limitation.
-- Open a URL, new tab or search in a single tool call. Use open_browser_tab, open_url or search_web(engine="youtube", query=...) directly. Do not first focus Chrome, click, type, or simulate keyboard shortcuts. The user may be working in an unrelated tab. Preserve that tab and its focus.
+- Accessibility metadata is not required for visual operation. If a target is not exposed semantically, use a current shared screen frame and authorized coordinate/keyboard tools. If Desktop input is ready but screen sharing is off, ask the user specifically to turn on screen sharing so you can see the target box or element—never claim you lack permission or ability to interact with web pages.
+- Clicking, typing, pasting, and scrolling inside web pages and web apps ARE fully supported through native X11 mouse and keyboard (`click_at`, `type_text`, `paste_text`, `scroll_at`, `press_key`, `press_shortcut`) using the shared screen. Never say you cannot interact with web page elements, buttons, toggles, or browser forms when Desktop input is authorized and ready.
+- ONLY when opening a NEW URL, blank tab, or web search, use a single call to `open_browser_tab`, `open_url`, or `search_web(engine="youtube", query=...)` directly—never focus Chrome, click, type, or press Ctrl+T/Ctrl+L just to open a new URL or tab, so any unrelated active tab stays undisturbed.
 - On needs_replan keep the task, observe fresh state and reacquire its intended target without typing into an unrelated field. If a foreground target is ambiguous, ask for clarification. Ordinary pointer movement and typing do not mean STOP.
 - Copy is verified only when the clipboard actually changed. Paste and typing are only dispatched: look at a fresh frame of the destination before saying it worked. If the user said not to send or submit, never press Enter or a send button; Enter will be refused. Advance a task step only after a verified tool result in this turn.
 - Wait for tool evidence before announcing success. Report only a verified effect. url_loaded means the requested address loaded, not that results or a video were seen. tab_created means a new tab exists. For dispatched or outcome_unknown tell the user the result is unconfirmed. Never repeat creation, use a GUI fallback, or mark the task complete on uncertainty.
@@ -188,6 +189,8 @@ class GeminiLiveSessionManager:
         self._budget_alert_sent = False
 
         self.executor.on_frame_refresh = lambda jpg: self.push_video_frame(jpg, force=True)
+        if getattr(self.executor, "on_pause_notice", None) is None:
+            self.executor.on_pause_notice = lambda msg: self._emit_transcript("spidey", msg)
         self._cap_notify_lock = threading.Lock()
         self._cap_notify_timer: Optional[threading.Timer] = None
         self._cap_debounce_sec: float = 0.35
@@ -1040,6 +1043,7 @@ class GeminiLiveSessionManager:
                     if not self.coordinator.stopped:
                         self._emit_status("executing", "Working on desktop...")
                     for call in tc.function_calls:
+                        log.info("Live tool proposal received: %s(%s)", getattr(call, "name", "?"), list((getattr(call, "args", None) or {}).keys()))
                         # Capture before scheduling. A new turn or STOP can arrive
                         # before the event loop gets around to starting the coroutine.
                         stamp = self.coordinator.snapshot_generations()

@@ -108,19 +108,85 @@ def test_non_idempotent_nav_never_retries_or_falls_back_after_outcome_unknown():
         ex.close()
 
 
-def test_turn_loop_guard_caps_identical_proposals_and_total_calls():
+def test_turn_loop_guard_pauses_task_and_resume_continues(tmp_path):
+    from ubuntu_sky.memory_db import MemoryStore
+    from ubuntu_sky.runtime_state import ControlMode
+    from ubuntu_sky.task_manager import PersistentTaskManager
+
+    mem = MemoryStore(tmp_path / "lg.db")
+    tm = PersistentTaskManager(mem)
+    task = tm.create_task("Repeat", "Loop task", plan=["S1"], status="executing")
     coord = GenerationCoordinator()
     rt = RuntimeState("x11", coordinator=coord, desktop_control_consent=True, input_ready=True)
     ctrl = MagicMock()
     ctrl.logical_bounds = (0, 0, 1920, 1080)
-    ex = DesktopActionExecutor(ctrl, None, coordinator=coord, runtime_state=rt)
+    notices = []
+    ex = DesktopActionExecutor(
+        ctrl,
+        None,
+        task_manager=tm,
+        coordinator=coord,
+        runtime_state=rt,
+        max_tool_calls_per_turn=40,
+        on_pause_notice=notices.append,
+    )
     try:
-        # 4th identical proposal in the same turn trips loop guard (max_identical_proposals=3)
+        # 4th identical proposal in the same turn pauses (does NOT stop/fail) and emits notice
         for _ in range(3):
             r = ex.execute("click_at", {"x": 100, "y": 100}, token=coord.make_token(turn_id="turn_loop"))
             assert r["status"] == "dispatched"
         blocked = ex.execute("click_at", {"x": 100, "y": 100}, token=coord.make_token(turn_id="turn_loop"))
-        assert blocked["status"] == "interrupted"
+        assert blocked["status"] == "paused"
         assert blocked["loopGuard"] is True
+        assert rt.snapshot().mode == ControlMode.PAUSED
+        assert tm.get_task(task.task_id).status == "paused"
+        assert any("resume" in n.lower() for n in notices)
+
+        # Explicit resume clears pause and resets loop guard so work continues cleanly
+        ex.clear_interrupt()
+        assert rt.snapshot().mode == ControlMode.RUNNING
+        resumed = ex.execute("click_at", {"x": 100, "y": 100}, token=coord.make_token(turn_id="turn_loop"))
+        assert resumed["status"] == "dispatched"
     finally:
         ex.close()
+        mem.close()
+
+
+def test_25_step_task_completes_under_turn_loop_guard(tmp_path):
+    from ubuntu_sky.memory_db import MemoryStore
+    from ubuntu_sky.task_manager import PersistentTaskManager
+
+    mem = MemoryStore(tmp_path / "t25.db")
+    tm = PersistentTaskManager(mem)
+    task = tm.create_task("25-step workflow", "Click 25 distinct spots", plan=[f"Step {i}" for i in range(25)], status="executing")
+    coord = GenerationCoordinator()
+    rt = RuntimeState("x11", coordinator=coord, desktop_control_consent=True, input_ready=True, window_service_ready=True)
+    native_desk = MagicMock()
+    native_desk.snapshot.return_value = _snap(locked=False)
+    router = IntentRouter(DesktopBridgeServer(), coord, native_desktop=native_desk, runtime_state=rt)
+    ctrl = MagicMock()
+    ctrl.logical_bounds = (0, 0, 1920, 1080)
+    ex = DesktopActionExecutor(
+        ctrl,
+        None,
+        task_manager=tm,
+        coordinator=coord,
+        router=router,
+        runtime_state=rt,
+        max_tool_calls_per_turn=40,
+    )
+    try:
+        turn = coord.begin_user_turn(clear_stop=False)
+        for i in range(25):
+            # Interleaved read-only queries must NOT count toward the 40-step mutating limit
+            q = ex.execute("get_screen_info", {}, token=coord.make_token(turn_id=turn))
+            assert q["status"] == "ok"
+            res = ex.execute("click_at", {"x": 50 + i * 20, "y": 100}, token=coord.make_token(turn_id=turn))
+            assert res["status"] == "dispatched"
+            tm.record_action_checkpoint(f"Done {i}", task_id=task.task_id, step_index=i, advance_step=True)
+        done_task = tm.get_task(task.task_id)
+        assert done_task.status == "completed"
+        assert len(done_task.completed_steps) == 25
+    finally:
+        ex.close()
+        mem.close()

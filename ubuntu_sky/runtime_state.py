@@ -235,9 +235,9 @@ class RuntimeState:
 
         if cap == "screen_sharing":
             if not s.screen_sharing_consent:
-                return False, "Screen sharing is disabled by user consent."
+                return False, "Screen sharing is off — ask the user to turn on screen sharing so you can see the target on screen."
             if not s.screen_ready or not s.screen_sharing_active:
-                return False, s.screen_reason or "Screen sharing is inactive."
+                return False, s.screen_reason or "Screen sharing is inactive — ask the user to turn on screen sharing so you can see the target on screen."
             return True, "ready"
 
         if s.session_locked:
@@ -364,7 +364,7 @@ class RuntimeState:
             f"- Desktop input (mouse & keyboard): {'authorized and ready' if inp_ok else inp_why}.\n"
             f"- Screen sharing: {'enabled and streaming' if scr_ok else scr_why}.\n"
             f"- Window & workspace management: {'ready' if win_ok else win_why}.\n"
-            f"- Chrome tab bridge: {'connected' if brow_ok else 'optional/disconnected (native X11 visual mouse/keyboard & screenshots remain active)'}.\n"
+            f"- Chrome tab bridge: {'connected' if brow_ok else 'optional/disconnected (native mouse, keyboard, pasting, clicking inside web pages, and screenshots remain fully available)'}.\n"
             f"- Clipboard: {'ready' if clip_ok else clip_why}."
         )
 

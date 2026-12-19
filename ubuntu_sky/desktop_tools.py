@@ -98,10 +98,12 @@ class DesktopActionExecutor:
         allow_browser_bridge: Optional[bool] = None,
         allow_legacy_terminal_tool: bool = False,
         require_confirm_consequential: bool = True,
+        max_tool_calls_per_turn: int = 40,
         action_speed: str = "balanced",
         stream_to_logical: Optional[Callable[[float, float], Tuple[float, float]]] = None,
         confirm_callback: Optional[Callable[[str, str], bool]] = None,
         on_action: Optional[Callable[..., None]] = None,
+        on_pause_notice: Optional[Callable[[str], None]] = None,
         on_frame_refresh: Optional[Callable[[bytes], None]] = None,
         clipboard_read: Optional[Callable[[], str]] = None,
         is_temporary: Optional[Callable[[], bool]] = None,
@@ -146,6 +148,7 @@ class DesktopActionExecutor:
         self.stream_to_logical = stream_to_logical
         self.confirm_callback = confirm_callback
         self.on_action = on_action
+        self.on_pause_notice = on_pause_notice
         self.on_frame_refresh = on_frame_refresh
         self.clipboard_read = clipboard_read
         self.clipboard_write = clipboard_write
@@ -159,7 +162,7 @@ class DesktopActionExecutor:
         self._input_surface = None
         self._verified_by_turn: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.is_temporary: Callable[[], bool] = is_temporary or (lambda: False)
-        self.loop_guard = TurnLoopGuard(max_calls_per_turn=16, max_identical_proposals=3)
+        self.loop_guard = TurnLoopGuard(max_calls_per_turn=max_tool_calls_per_turn, max_identical_proposals=3)
         self.contract_runner = ExecutionContractRunner(
             runtime_state=self.runtime_state,
             bridge=self.bridge,
@@ -266,8 +269,9 @@ class DesktopActionExecutor:
                 pass
 
     def clear_interrupt(self) -> None:
-        """Explicitly re-arms after stop ONLY when initiated by explicit user command/session start."""
+        """Explicitly re-arms after stop/pause ONLY when initiated by explicit user command/session start."""
         self.cancel_event.clear()
+        self.loop_guard.reset_turn()
         self.runtime_state.resume(by_user=True)
         if self.input_ctrl is not None and hasattr(self.input_ctrl, "clear_cancellation"):
             try:
@@ -596,6 +600,12 @@ class DesktopActionExecutor:
         if effective_scope is not None:
             allowed, deny_reason = effective_scope.allows(name, args)
             if not allowed:
+                log.warning(
+                    "Scope %s denied tool %s: %s",
+                    effective_scope.kind.value,
+                    name,
+                    deny_reason,
+                )
                 return {"status": "denied", "message": deny_reason, "requestId": tok.request_id}
 
         # Bind active task ID & step index upfront (never switch tasks mid-flight implicitly)
@@ -603,16 +613,21 @@ class DesktopActionExecutor:
         task_id = tok.task_id or (bound_task.task_id if bound_task else None)
         step_index = tok.step_index if tok.step_index is not None else (bound_task.current_step_index if bound_task else None)
 
-        # Read-only queries run safely without _exec_lock
+        # Read-only queries run safely without _exec_lock (and never count toward TurnLoopGuard)
         if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "read_clipboard"):
             return self._execute_read_only(name, args, tok)
 
-        if name not in ("task_control", "manage_task"):
+        if not is_read_only and name not in ("task_control", "manage_task"):
             guard_msg = self.loop_guard.record_and_check(tok.turn_id, name, args)
             if guard_msg is not None:
-                self.runtime_state.pause("loop_guard", cancel_pending=True)
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="loop_guard", summary=guard_msg, status="interrupted")
-                return {"status": "interrupted", "loopGuard": True, "message": guard_msg, "requestId": tok.request_id}
+                self.pause("loop_guard")
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="loop_guard", summary=guard_msg, status="paused")
+                if self.on_pause_notice is not None:
+                    try:
+                        self.on_pause_notice(guard_msg)
+                    except Exception:
+                        pass
+                return {"status": "paused", "loopGuard": True, "message": guard_msg, "requestId": tok.request_id}
 
         if name in NAV_TOOLS and effective_scope and effective_scope.kind == ActionScopeKind.BROWSER_NAVIGATION:
             # A retry through a different tool must not create a second tab.

@@ -19,6 +19,7 @@ CONTRACT_RESULT_STATUSES = frozenset(
         "failed",
         "denied",
         "interrupted",
+        "paused",
         "needs_replan",
         "ambiguous",
         "unavailable",
@@ -54,14 +55,24 @@ class DesktopAction:
 
 
 class TurnLoopGuard:
-    """Caps per-turn tool calls and identical repeated proposals (P28)."""
+    """Caps per-turn mutating tool calls and identical repeated proposals (P28)."""
 
-    def __init__(self, max_calls_per_turn: int = 16, max_identical_proposals: int = 3) -> None:
+    def __init__(self, max_calls_per_turn: int = 40, max_identical_proposals: int = 3) -> None:
         self.max_calls_per_turn = max(1, int(max_calls_per_turn))
         self.max_identical_proposals = max(1, int(max_identical_proposals))
         self._lock = threading.Lock()
         self._turn_calls: Dict[str, int] = {}
         self._identical: Dict[Tuple[str, str], int] = {}
+
+    def reset_turn(self, turn_id: Optional[str] = None) -> None:
+        with self._lock:
+            if turn_id is None:
+                self._turn_calls.clear()
+                self._identical.clear()
+            else:
+                self._turn_calls.pop(turn_id, None)
+                for k in [key for key in self._identical if key[0] == turn_id]:
+                    self._identical.pop(k, None)
 
     def record_and_check(self, turn_id: str, name: str, args: Dict[str, Any]) -> Optional[str]:
         sig = f"{name}:{payload_digest(args)}"
@@ -72,11 +83,11 @@ class TurnLoopGuard:
             cnt = self._turn_calls.get(turn_id, 0) + 1
             self._turn_calls[turn_id] = cnt
             if cnt > self.max_calls_per_turn:
-                return f"Loop guard stopped turn after {cnt} tool proposals (limit {self.max_calls_per_turn})."
+                return f"Paused after reaching the per-turn step limit ({self.max_calls_per_turn}) — say resume to continue."
             same = self._identical.get((turn_id, sig), 0) + 1
             self._identical[(turn_id, sig)] = same
             if same > self.max_identical_proposals:
-                return f"Loop guard stopped turn after {same} identical {name!r} proposals."
+                return f"Paused after {same} identical {name!r} calls — say resume to continue."
         return None
 
 

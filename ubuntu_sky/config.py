@@ -134,6 +134,7 @@ class SkyConfig:
     require_confirm_consequential: bool = True
     allow_browser_bridge: bool = True
     allow_legacy_terminal_tool: bool = False
+    max_tool_calls_per_turn: int = 40
     action_speed: str = "balanced"  # deliberate | balanced | fast
     portal_restore_token: str = ""
     x11_control_consent: bool = True

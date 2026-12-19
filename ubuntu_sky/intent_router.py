@@ -156,8 +156,16 @@ def _derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
         return ActionScope(kind=ActionScopeKind.BROWSER_NAVIGATION, trusted_text=clean,
                            target_site=site_host, turn_id=turn_id, navigation_url=destination)
 
-    # Browser tab switching: e.g. "switch back to ChatGPT", "go to the ChatGPT tab"
-    if site_host and re.search(r"\b(?:switch|back|return|focus|go to|show|tab|conversation|talking)\b", effective) and not re.search(r"\b(?:click|type|write|ask|submit|send|download)\b", effective):
+    _COMPOUND_INPUT_VERBS_RE = re.compile(
+        r"\b(?:click|double[- ]?click|right[- ]?click|type|write|paste|copy|press|hotkey|shortcut|"
+        r"fill|enter|select|scroll|search|find|ask|submit|send|download|upload|toggle|"
+        r"turn\s+(?:on|off)|enable|disable|dark\s+mode|light\s+mode|theme|"
+        r"karo|likho|chala[oa]?|dabao|bhejo|likh|batao)\b",
+        re.IGNORECASE,
+    )
+
+    # Browser tab switching: pure switch requests ONLY (any compound input verb delegates to FULL_ASSISTANT)
+    if site_host and re.search(r"\b(?:switch|back|return|focus|go to|show|tab|conversation|talking)\b", effective) and not _COMPOUND_INPUT_VERBS_RE.search(effective):
         return ActionScope(
             kind=ActionScopeKind.BROWSER_TAB_ONLY,
             trusted_text=clean,
@@ -168,7 +176,7 @@ def _derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
         )
 
     # Window switching ("switch back to Chrome", "focus Files", "bring up Terminal")
-    if re.search(r"\b(?:switch(?:\s+back)?\s+to|go back to|return to|focus|bring up|activate)\b", effective) and not re.search(r"\b(?:click|type|delete|send|install|download|edit|turn on|turn off)\b", effective):
+    if re.search(r"\b(?:switch(?:\s+back)?\s+to|go back to|return to|focus|bring up|activate)\b", effective) and not _COMPOUND_INPUT_VERBS_RE.search(effective) and not re.search(r"\b(?:delete|install|edit)\b", effective):
         return ActionScope(
             kind=ActionScopeKind.SWITCH_ONLY,
             trusted_text=clean,
