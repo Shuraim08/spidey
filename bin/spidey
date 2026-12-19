@@ -11,7 +11,26 @@ import subprocess
 import sys
 from pathlib import Path
 
-PROJECT_DIR = Path("/home/shuraim/Desktop/BABU/projects /Ubuntu-Sky")
+def _project_dir() -> Path:
+    """Where SPIDEY is checked out: $SPIDEY_HOME, else next to this script (also through a
+    ~/.local/bin symlink), else the path recorded by scripts/install.sh."""
+    env = os.environ.get("SPIDEY_HOME", "").strip()
+    if env and (Path(env) / "run.sh").is_file():
+        return Path(env)
+    here = Path(__file__).resolve().parent.parent
+    if (here / "run.sh").is_file():
+        return here
+    recorded = Path.home() / ".config" / "ubuntu-sky" / "project_dir"
+    try:
+        path = Path(recorded.read_text(encoding="utf-8").strip())
+        if (path / "run.sh").is_file():
+            return path
+    except OSError:
+        pass
+    return here
+
+
+PROJECT_DIR = _project_dir()
 RUN_SH = PROJECT_DIR / "run.sh"
 LEGACY_IPC_PATH = "/tmp/spidey-ubuntu-assistant-ipc"
 

@@ -54,7 +54,7 @@
 
 ### Added
 - Original geometric vector SPIDEY spider emblem integrated into the circular energy core (`ubuntu_sky/emblem.py`, `ubuntu_sky/energy_core.py`) and application launcher icons.
-- Native GNOME Shell 46 user-level extension (`spidey@local` in `~/.local/share/gnome-shell/extensions/spidey@local/`), monochrome symbolic panel icon with live assistant state, quick menu, single-instance IPC, and global `spidey` terminal command (`/home/shuraim/.local/bin/spidey`).
+- Native GNOME Shell 46 user-level extension (`spidey@local` in `~/.local/share/gnome-shell/extensions/spidey@local/`), monochrome symbolic panel icon with live assistant state, quick menu, single-instance IPC, and global `spidey` terminal command (`~/.local/bin/spidey`).
 
 ## [0.2.0] - 2026-12-16 — SPIDEY Transformation & Audio Intelligence Upgrade
 

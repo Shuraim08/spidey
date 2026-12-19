@@ -2,8 +2,8 @@
 Type=Application
 Name=SPIDEY
 GenericName=Intelligent Desktop Assistant
-Comment=Native Wayland voice & vision desktop assistant powered by Gemini Live
-Exec="/home/shuraim/Desktop/BABU/projects /Ubuntu-Sky/run.sh"
+Comment=Voice and screen-aware desktop assistant powered by Gemini Live
+Exec="@RUN_SH@"
 Icon=spidey
 Terminal=false
 Categories=Utility;

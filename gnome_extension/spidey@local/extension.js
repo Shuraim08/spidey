@@ -19,7 +19,18 @@ function getControlSocketPath() {
 }
 
 const LEGACY_IPC_SOCKET_PATH = '/tmp/spidey-ubuntu-assistant-ipc';
-const FALLBACK_RUN_SH = '/home/shuraim/Desktop/BABU/projects /Ubuntu-Sky/run.sh';
+// Used only when the `spidey` command is not installed. scripts/install.sh records the
+// checkout location in ~/.config/ubuntu-sky/project_dir.
+function fallbackRunSh() {
+    try {
+        const path = `${GLib.get_home_dir()}/.config/ubuntu-sky/project_dir`;
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (ok)
+            return `${new TextDecoder().decode(bytes).trim()}/run.sh`;
+    } catch (_err) {
+    }
+    return null;
+}
 
 const STATE_STYLE_CLASSES = [
     'spidey-state-offline',
@@ -310,9 +321,14 @@ class SpideyPanelIndicator extends PanelMenu.Button {
             };
             cmd = `${GLib.shell_quote(cliBin)} ${subMap[action] || 'open'}`;
         } else {
+            const runSh = fallbackRunSh();
+            if (!runSh) {
+                console.warn('[spidey@local] spidey command not found; run scripts/install.sh');
+                return;
+            }
             cmd = flag
-                ? `${GLib.shell_quote(FALLBACK_RUN_SH)} ${flag}`
-                : GLib.shell_quote(FALLBACK_RUN_SH);
+                ? `${GLib.shell_quote(runSh)} ${flag}`
+                : GLib.shell_quote(runSh);
         }
 
         try {
