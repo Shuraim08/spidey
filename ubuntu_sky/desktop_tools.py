@@ -13,6 +13,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google.genai import types
 
+from ubuntu_sky.action_contract import (
+    ActionObservation,
+    DesktopAction,
+    ExecutionContractRunner,
+    TurnLoopGuard,
+)
 from ubuntu_sky.browser_navigation import NAV_TOOLS, open_target, search_url, web_url
 from ubuntu_sky.desktop_backend import DesktopInput, ForegroundChanged, ScreenCapture
 from ubuntu_sky.desktop_bridge import DesktopBridgeServer
@@ -153,6 +159,14 @@ class DesktopActionExecutor:
         self._input_surface = None
         self._verified_by_turn: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.is_temporary: Callable[[], bool] = is_temporary or (lambda: False)
+        self.loop_guard = TurnLoopGuard(max_calls_per_turn=16, max_identical_proposals=3)
+        self.contract_runner = ExecutionContractRunner(
+            runtime_state=self.runtime_state,
+            bridge=self.bridge,
+            router=self.router,
+            screen_cap_provider=lambda: self._screen_cap,
+            cancel_event=self.cancel_event,
+        )
         self._last_desktop_consent = self.runtime_state.snapshot().desktop_control_consent
         self._unsub_runtime_state = self.runtime_state.subscribe(self._on_runtime_consent_changed)
 
@@ -593,6 +607,13 @@ class DesktopActionExecutor:
         if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "read_clipboard"):
             return self._execute_read_only(name, args, tok)
 
+        if name not in ("task_control", "manage_task"):
+            guard_msg = self.loop_guard.record_and_check(tok.turn_id, name, args)
+            if guard_msg is not None:
+                self.runtime_state.pause("loop_guard", cancel_pending=True)
+                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="loop_guard", summary=guard_msg, status="interrupted")
+                return {"status": "interrupted", "loopGuard": True, "message": guard_msg, "requestId": tok.request_id}
+
         if name in NAV_TOOLS and effective_scope and effective_scope.kind == ActionScopeKind.BROWSER_NAVIGATION:
             # A retry through a different tool must not create a second tab.
             canonical_key = "bound-navigation"
@@ -760,6 +781,79 @@ class DesktopActionExecutor:
             }
 
         return {"status": "error", "message": f"Unknown read query: {name}", "requestId": tok.request_id}
+
+    def _run_browser_navigation_action(
+        self,
+        name: str,
+        args: Dict[str, Any],
+        tok: CancelToken,
+        *,
+        task_id: Optional[str],
+        step_index: Optional[int],
+        effective_scope: Optional[ActionScope],
+    ) -> Dict[str, Any]:
+        if effective_scope and effective_scope.kind == ActionScopeKind.BROWSER_NAVIGATION:
+            destination = effective_scope.navigation_url
+            if destination is None:
+                return {"status": "denied", "message": "Missing authorized target."}
+        elif name == "search_web":
+            destination = search_url(
+                str(args.get("engine", "google")).strip().lower(),
+                str(args.get("query", "")),
+            )
+        else:
+            destination = str(args.get("url", "")).strip()
+            if destination or name != "open_browser_tab":
+                destination = web_url(destination)
+
+        def _precondition(obs: ActionObservation) -> Optional[Dict[str, Any]]:
+            if self.router.native_desktop is None and not self.bridge.desktop_connected:
+                return {"status": "denied", "message": "Cannot verify the desktop lock before opening the address."}
+            if obs.snapshot is None or obs.locked is not False:
+                return {"status": "denied", "message": "Desktop locked or lock state unavailable."}
+            return None
+
+        def _ensure_ready() -> None:
+            if not self.allow_desktop_control or tok.is_cancelled() or self.cancel_event.is_set():
+                raise InterruptedError("Navigation cancelled before dispatch.")
+            if self.router.native_desktop is None and not self.bridge.desktop_connected:
+                raise PermissionError("Cannot verify the desktop lock before opening the address.")
+            self._check_unlocked(tok)
+
+        def _perform(_obs: ActionObservation) -> Dict[str, Any]:
+            return open_target(self.bridge, self.allow_browser_bridge, destination, tok, _ensure_ready)
+
+        def _postcondition(_before: ActionObservation, raw: Dict[str, Any], _after: ActionObservation) -> Dict[str, Any]:
+            if tok.is_cancelled() or self.cancel_event.is_set():
+                return {"status": "interrupted", "message": "Stopped. Check existing tabs before retrying."}
+            if raw.get("method") == "native_launcher" and raw.get("status") == "dispatched":
+                self._push_fresh_frame()
+            summary = {
+                "url_loaded": "Background address loaded",
+                "tab_created": "Background tab created",
+            }.get(raw.get("effect"), "Browser request")
+            self._emit_lifecycle(
+                token=tok,
+                task_id=task_id,
+                step_index=step_index,
+                kind="url",
+                summary=summary,
+                status=raw["status"],
+                result=raw,
+            )
+            return raw
+
+        action = DesktopAction(
+            name=name,
+            target=destination,
+            evidence_kind="browser_navigation",
+            idempotent=False,
+            requires_input=False,
+            precondition=_precondition,
+            perform=_perform,
+            postcondition=_postcondition,
+        )
+        return self.contract_runner.run(action, token=tok, scope=effective_scope)
 
     def _execute_locked(
         self,
@@ -1221,33 +1315,14 @@ class DesktopActionExecutor:
                 return res
 
             if name in NAV_TOOLS:
-                if effective_scope and effective_scope.kind == ActionScopeKind.BROWSER_NAVIGATION:
-                    destination = effective_scope.navigation_url
-                    if destination is None:
-                        return {"status": "denied", "message": "Missing authorized target."}
-                elif name == "search_web":
-                    destination = search_url(str(args.get("engine", "google")).strip().lower(),
-                                             str(args.get("query", "")))
-                else:
-                    destination = str(args.get("url", "")).strip()
-                    if destination or name != "open_browser_tab":
-                        destination = web_url(destination)
-
-                def ensure_ready():
-                    if not self.allow_desktop_control or tok.is_cancelled() or self.cancel_event.is_set():
-                        raise InterruptedError("Navigation cancelled before dispatch.")
-                    if self.router.native_desktop is None and not self.bridge.desktop_connected:
-                        raise PermissionError("Cannot verify the desktop lock before opening the address.")
-                    self._check_unlocked(tok)
-
-                res = open_target(self.bridge, self.allow_browser_bridge, destination, tok, ensure_ready)
-                if tok.is_cancelled() or self.cancel_event.is_set():
-                    return {"status": "interrupted", "message": "Stopped. Check existing tabs before retrying."}
-                summary = {"url_loaded": "Background address loaded",
-                           "tab_created": "Background tab created"}.get(res.get("effect"), "Browser request")
-                self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index,
-                                     kind="url", summary=summary, status=res["status"], result=res)
-                return res
+                return self._run_browser_navigation_action(
+                    name,
+                    args,
+                    tok,
+                    task_id=task_id,
+                    step_index=step_index,
+                    effective_scope=effective_scope,
+                )
 
             if name in ("copy_selected_text", "copy_to_clipboard"):
                 ctrl = self._require_input(tok)
