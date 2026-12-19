@@ -283,6 +283,14 @@ class GenerationCoordinator:
             self._suppress_audio_through_cancel_gen = max(self._suppress_audio_through_cancel_gen, self._cancel_gen)
             return self._cancel_gen
 
+    def bump_cancel(self, reason: str = "paused") -> int:
+        """Cancels in-flight tokens and wakes blockers on pause/disconnect without entering STOPPED."""
+        with self._lock:
+            self._cancel_gen += 1
+            self._suppress_audio_through_cancel_gen = self._cancel_gen
+            self._wake_blockers_locked()
+            return self._cancel_gen
+
     def clear_stop_explicit(self) -> int:
         """Called only when resuming explicitly or starting a new session/turn."""
         with self._lock:

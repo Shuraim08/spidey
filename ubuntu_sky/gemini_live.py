@@ -24,7 +24,7 @@ from ubuntu_sky.conversation_manager import ConversationTurnManager, TurnIntent
 from ubuntu_sky.desktop_backend import ScreenCapture
 from ubuntu_sky.desktop_tools import DesktopActionExecutor, build_tool_declarations
 from ubuntu_sky.intent_router import derive_action_scope
-from ubuntu_sky.runtime_state import RuntimeState
+from ubuntu_sky.runtime_state import ControlMode, RuntimeState, SpeechState
 from ubuntu_sky.security import ActionScopeKind, CancelToken, GenerationCoordinator, MutationQueue
 from ubuntu_sky.task_manager import PersistentTaskManager
 
@@ -176,6 +176,7 @@ class GeminiLiveSessionManager:
         self._admitted_calls: dict[tuple[int, str], CancelToken] = {}
         self._cancelled_calls: dict[tuple[int, str], None] = {}
         self._last_confirmed_barge_at = 0.0
+        self._stopped_reply_turn_id = ""
         self._suppress_model_audio_until = 0.0
         self._suppressed_cancel_gen = -1
         self._unconfirmed_server_interrupts = 0
@@ -233,6 +234,8 @@ class GeminiLiveSessionManager:
 
         self._stop_requested.clear()
         self.coordinator.bump_session("live_start")
+        self.runtime_state.resume(by_user=True)
+        self.runtime_state.set_speech_state(SpeechState.LISTENING)
         self.executor.clear_interrupt()
         self._suppressed_cancel_gen = -1
         self._last_user_activity_at = time.monotonic()
@@ -257,11 +260,13 @@ class GeminiLiveSessionManager:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
         self._connected = False
+        self.runtime_state.set_speech_state(SpeechState.IDLE)
         self.runtime_state.set_ready(gemini_connected=False, mic_ready=False, screen_sharing_active=False)
 
     def emergency_stop(self) -> None:
         """Direct high-priority STOP outside MutationQueue: bumps cancel_gen, suppresses audio, wakes confirm dialogs."""
         snap = self.runtime_state.stop("emergency_stop")
+        self.runtime_state.set_speech_state(SpeechState.LISTENING if self._connected else SpeechState.IDLE)
         self._suppressed_cancel_gen = snap.cancel_gen
         self._suppress_model_audio_until = time.monotonic() + 30.0
         self.mutation_queue.cancel_and_drain("emergency_stop")
@@ -271,15 +276,28 @@ class GeminiLiveSessionManager:
             self.context_manager.finalize_assistant_turn(interrupted=True)
         self._emit_status("paused", "Emergency stop")
 
+    def pause_execution(self, reason: str = "paused_by_user") -> None:
+        """Pauses active execution/task without entering STOPPED (preserves completed_steps)."""
+        self.runtime_state.pause(reason, cancel_pending=True)
+        self.mutation_queue.cancel_and_drain(reason)
+        self.speaker.flush()
+        if hasattr(self.executor, "pause"):
+            self.executor.pause(reason)
+        if self.task_manager is not None:
+            self.task_manager.pause_active_task(reason)
+        self._emit_status("paused", "Paused")
+
     def resume_after_stop(self) -> None:
         self._suppress_model_audio_until = 0.0
         self._suppressed_cancel_gen = -1
+        self.runtime_state.resume(by_user=True)
         self.executor.clear_interrupt()
         if self._connected:
+            self.runtime_state.set_speech_state(SpeechState.LISTENING)
             self._emit_status("listening", f"Connected ({self.config.model})")
 
     def send_text(self, text: str) -> None:
-        """Queues a trusted typed command/message. Never blindly re-arms after STOP on unrelated/stop text."""
+        """Queues a trusted typed command/message. Only explicit resume leaves STOPPED."""
         clean = text.strip()
         if not clean:
             return
@@ -295,32 +313,35 @@ class GeminiLiveSessionManager:
         if analysis.intent == TurnIntent.STOP_EXPLICIT:
             self.emergency_stop()
             return
-        if analysis.intent == TurnIntent.PAUSE_TASK and self.task_manager is not None:
-            self.task_manager.pause_active_task("paused_by_user")
-            self.speaker.flush()
+        if analysis.intent == TurnIntent.PAUSE_TASK:
+            self.pause_execution("paused_by_user")
             turn = self.coordinator.begin_user_turn(clear_stop=False)
             self.executor.set_turn_context(turn, derive_action_scope(clean, turn_id=turn))
-            self.mutation_queue.cancel_and_drain("paused_by_user")
-        elif analysis.intent == TurnIntent.FORGET_TASK and self.task_manager is not None:
+            return
+        if analysis.intent == TurnIntent.FORGET_TASK and self.task_manager is not None:
             self.task_manager.forget_active_task()
             turn = self.coordinator.begin_user_turn(clear_stop=False)
             self.executor.set_turn_context(turn, derive_action_scope(clean, turn_id=turn))
             self.mutation_queue.cancel_and_drain("forgotten_by_user")
+        elif analysis.intent == TurnIntent.RESUME_TASK:
+            self.resume_after_stop()
+            turn_id = self.coordinator.begin_user_turn(clear_stop=False)
+            scope = derive_action_scope(clean, turn_id=turn_id)
+            self.executor.set_turn_context(turn_id, scope)
+            self._suppress_model_audio_until = 0.0
+            self.coordinator.clear_audio_suppression_for_new_turn()
         else:
             effective = analysis.effective_clause or clean
             turn_id = self.coordinator.begin_user_turn(clear_stop=False)
             scope = derive_action_scope(effective, turn_id=turn_id)
             self.executor.set_turn_context(turn_id, scope)
-            # A fresh instruction must not invalidate work already admitted. Only
-            # a deliberate, typed action or resume may re-arm a stopped controller.
-            explicit = re.match(
-                r"^(?:(?:hey )?spidey[, ]+)?(?:please )?(?:resume|continue|press|open|switch|"
-                r"click|move|type|visit|search|find|navigate|launch|scroll|paste)\b", clean, re.I)
-            if self.coordinator.stopped and explicit and scope.kind not in (
+            is_stopped = (self.runtime_state.snapshot().mode == ControlMode.STOPPED) or self.coordinator.stopped
+            if is_stopped and scope.kind not in (
                 ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY
             ):
-                self.resume_after_stop()
-            if not self.coordinator.stopped:
+                self._emit_transcript("spidey", "I'm stopped — say resume to continue.")
+                return
+            if not is_stopped:
                 self._suppress_model_audio_until = 0.0
                 self.coordinator.clear_audio_suppression_for_new_turn()
 
@@ -382,6 +403,7 @@ class GeminiLiveSessionManager:
             self._current_user_utterance = ""
             self._current_turn_is_backchannel = False
             self.conversation_manager.reset_utterance()
+            self.runtime_state.set_speech_state(SpeechState.USER_SPEAKING)
             turn_id = self.coordinator.begin_user_turn(clear_stop=False)
             self.executor.set_turn_context(turn_id, None)
 
@@ -398,8 +420,8 @@ class GeminiLiveSessionManager:
                 self.speaker.set_ducked(False)
                 return
             self._last_confirmed_barge_at = time.monotonic()
-            cgen = self.coordinator.trigger_barge_in()
-            self._suppressed_cancel_gen = cgen - 1
+            barge_snap = self.runtime_state.on_barge_in()
+            self._suppressed_cancel_gen = barge_snap.cancel_gen - 1
             self._suppress_model_audio_until = time.monotonic() + 1.2
             self.conversation_manager.diagnostics.record(
                 "client_vad_interruption",
@@ -410,6 +432,10 @@ class GeminiLiveSessionManager:
             if self.context_manager is not None:
                 self.context_manager.finalize_assistant_turn(interrupted=True)
             self._emit_status("listening", "Listening")
+
+        if res.speech_ended:
+            self.runtime_state.set_speech_state(SpeechState.THINKING)
+            self.speaker.set_ducked(False)
 
         if self._mic_muted or self.config.local_only_mode:
             return
@@ -434,7 +460,6 @@ class GeminiLiveSessionManager:
             )
 
         if res.speech_ended:
-            self.speaker.set_ducked(False)
             if use_client_vad:
                 with self._framing_lock:
                     was_open = self._active_activity_open
@@ -778,7 +803,9 @@ class GeminiLiveSessionManager:
                     self.conversation_manager.diagnostics.record("network_disconnection", msg)
 
                 self.mutation_queue.cancel_and_drain("disconnected")
-                self.coordinator.trigger_stop("disconnected")
+                self.runtime_state.pause("disconnected", cancel_pending=True)
+                self.runtime_state.set_speech_state(SpeechState.IDLE)
+                self._admitted_calls.clear()
                 if self.task_manager is not None:
                     self.task_manager.pause_active_task("disconnected")
 
@@ -936,9 +963,10 @@ class GeminiLiveSessionManager:
                         elif analysis.intent == TurnIntent.FORGET_TASK and self.task_manager is not None:
                             self.mutation_queue.cancel_and_drain("forgotten_by_user")
                             self.task_manager.forget_active_task()
-                        elif analysis.intent == TurnIntent.PAUSE_TASK and self.task_manager is not None:
-                            self.mutation_queue.cancel_and_drain("paused_by_voice")
-                            self.task_manager.pause_active_task("paused_by_voice")
+                        elif analysis.intent == TurnIntent.PAUSE_TASK:
+                            self.pause_execution("paused_by_voice")
+                        elif analysis.intent == TurnIntent.RESUME_TASK:
+                            self.resume_after_stop()
                         if self.context_manager is not None:
                             self.context_manager.update_active_user_turn(self._current_user_utterance)
                         self._emit_transcript("user", chunk)
@@ -947,8 +975,18 @@ class GeminiLiveSessionManager:
                         # packet. Only a locally identified single browser command
                         # is subject to this result gate.
                         scope = derive_action_scope(self._current_user_utterance)
+                        cur_turn = self.coordinator.current_turn_id
+                        is_stopped = (self.runtime_state.snapshot().mode == ControlMode.STOPPED) or self.coordinator.stopped
+                        if (
+                            is_stopped
+                            and analysis.intent != TurnIntent.RESUME_TASK
+                            and scope.kind not in (ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY)
+                            and self._stopped_reply_turn_id != cur_turn
+                        ):
+                            self._stopped_reply_turn_id = cur_turn
+                            self._emit_transcript("spidey", "I'm stopped — say resume to continue.")
                         self._voice_destination = (
-                            (self.coordinator.current_turn_id, scope.navigation_url)
+                            (cur_turn, scope.navigation_url)
                             if scope.kind == ActionScopeKind.BROWSER_NAVIGATION else None
                         )
 
@@ -966,6 +1004,7 @@ class GeminiLiveSessionManager:
                             or cur_cgen == self._suppressed_cancel_gen
                         )
                         if not suppressed:
+                            self.runtime_state.set_speech_state(SpeechState.SPIDEY_SPEAKING)
                             self.speaker.set_expecting_stream(True)
                             self._emit_status("speaking", "SPIDEY speaking")
                             for part in sc.model_turn.parts:
@@ -992,6 +1031,7 @@ class GeminiLiveSessionManager:
                         if self.context_manager is not None:
                             self.context_manager.finalize_assistant_turn(interrupted=False)
                         self._emit_status("idle" if not self.coordinator.stopped else "paused", "Ready" if not self.coordinator.stopped else "Emergency stop")
+                        self.runtime_state.set_speech_state(SpeechState.LISTENING if self._connected else SpeechState.IDLE)
                         if self.on_turn_complete is not None:
                             self.on_turn_complete()
 

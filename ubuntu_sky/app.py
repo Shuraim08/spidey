@@ -506,11 +506,15 @@ class SpideyApp(QtCore.QObject):
         self.runtime_state.set_ready(session_locked=bool(snap.locked))
         if snap.locked and not self._last_locked:
             self._last_locked = True
-            self.runtime_state.stop("screen_locked")
-            self.mutation_queue.cancel_and_drain("screen_locked")
+            # Screen lock -> PAUSED (not STOPPED); unlock does not auto-resume.
             if self.executor:
-                self.executor.interrupt("screen_locked")
-            self.approvals.revoke_all()
+                self.executor.pause("screen_locked")
+            else:
+                self.runtime_state.pause("screen_locked", cancel_pending=True)
+                self.mutation_queue.cancel_and_drain("screen_locked")
+                self.approvals.revoke_all()
+                if self.task_manager:
+                    self.task_manager.pause_active_task("screen_locked")
         elif not snap.locked and self._last_locked:
             self._last_locked = False
 
@@ -647,8 +651,9 @@ class SpideyApp(QtCore.QObject):
         if lower.startswith("local:"):
             # Plain direct local desktop command (works offline without Gemini/mic/capture)
             query = raw.split(":", 1)[1].strip()
-            self.runtime_state.resume(by_user=True)
-            turn_id = self.coordinator.begin_user_turn(clear_stop=True)
+            if self.runtime_state.snapshot().mode == ControlMode.STOPPED:
+                return json.dumps({"status": "stopped", "message": "I'm stopped — say resume to continue."})
+            turn_id = self.coordinator.begin_user_turn(clear_stop=False)
             scope = derive_action_scope(query, turn_id=turn_id)
             tok = self.coordinator.make_token(turn_id=turn_id, timeout_sec=3.0)
             out = self.router.try_handle_locally(query, scope, tok)
@@ -683,6 +688,14 @@ class SpideyApp(QtCore.QObject):
         if lower in ("stop", "stop_task"):
             self._on_emergency_stop()
             return "ok:stopped"
+        if lower in ("resume", "resume_task"):
+            if self.live is not None and hasattr(self.live, "resume_after_stop"):
+                self.live.resume_after_stop()
+            elif self.executor is not None:
+                self.executor.clear_interrupt()
+            else:
+                self.runtime_state.resume(by_user=True)
+            return "ok:resumed"
         if lower == "history":
             self.window.showNormal()
             self.window.open_history_drawer()
@@ -1006,6 +1019,7 @@ class SpideyApp(QtCore.QObject):
                         conversation_manager=self.conversation_manager,
                         context_manager=self.context_manager,
                         task_manager=self.task_manager,
+                        runtime_state=self.runtime_state,
                         backend_name=self.display_info.kind.value,
                         on_status=lambda st, msg: self.bridge.status_changed.emit(st, msg),
                         on_transcript=lambda r, t: self.bridge.transcript_received.emit(r, t),
@@ -1283,6 +1297,20 @@ class SpideyApp(QtCore.QObject):
         turn_id = self.coordinator.begin_user_turn(clear_stop=False)
         scope = derive_action_scope(clean, turn_id=turn_id)
 
+        if clean.lower() in ("resume", "continue") and self.live is None:
+            self.runtime_state.resume(by_user=True)
+            if self.executor is not None:
+                self.executor.clear_interrupt()
+            self.window.append_feed("spidey", "Resumed.")
+            return
+
+        if (
+            self.runtime_state.snapshot().mode == ControlMode.STOPPED
+            and scope.kind not in (ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY)
+        ):
+            self.window.append_feed("spidey", "I'm stopped — say resume to continue.")
+            return
+
         # Route deterministic local desktop/browser/query/stop commands BEFORE starting Gemini/portals/mic!
         if scope.kind in (
             ActionScopeKind.STOP_ONLY,
@@ -1382,7 +1410,7 @@ class SpideyApp(QtCore.QObject):
     def sleep_session(self, play_chime: bool = True) -> None:
         self._preview_timer.stop()
         self._inactivity_timer.stop()
-        self.runtime_state.stop("sleep_session")
+        self.runtime_state.pause("sleep_session", cancel_pending=True)
         self.mutation_queue.cancel_and_drain("sleep_session")
         self.approvals.revoke_all()
         if play_chime and self.speaker is not None:

@@ -16,6 +16,14 @@ class ControlMode(str, Enum):
     STOPPED = "stopped"
 
 
+class SpeechState(str, Enum):
+    IDLE = "idle"
+    LISTENING = "listening"
+    USER_SPEAKING = "user_speaking"
+    THINKING = "thinking"
+    SPIDEY_SPEAKING = "spidey_speaking"
+
+
 class CapabilityState(str, Enum):
     CONFIGURED = "configured"
     INITIALIZING = "initializing"
@@ -50,8 +58,9 @@ class RuntimeSnapshot:
     user_takeover: bool = False
     active_task_id: Optional[str] = None
 
-    # Control mode & shared coordinator generations
-    mode: ControlMode = ControlMode.PAUSED
+    # Control mode, speech state, & shared coordinator generations
+    mode: ControlMode = ControlMode.RUNNING
+    speech_state: SpeechState = SpeechState.IDLE
     stop_reason: str = ""
     session_gen: int = 1
     cancel_gen: int = 1
@@ -134,6 +143,7 @@ class RuntimeState:
         self._session_locked = bool(session_locked)
         self._user_takeover = False
         self._active_task_id: Optional[str] = None
+        self._speech_state = SpeechState.IDLE
         if mode is not None:
             self._mode = mode
         else:
@@ -188,7 +198,9 @@ class RuntimeState:
                 session_locked=self._session_locked,
                 user_takeover=self._user_takeover,
                 active_task_id=self._active_task_id,
+                # Control mode, speech state, & shared coordinator generations
                 mode=mode,
+                speech_state=self._speech_state,
                 stop_reason=reason,
                 session_gen=self.coordinator.session_gen,
                 cancel_gen=self.coordinator.cancel_gen,
@@ -312,11 +324,26 @@ class RuntimeState:
             self.coordinator.trigger_stop(reason)
             return self._emit_locked()
 
-    def pause(self, reason: str = "paused") -> RuntimeSnapshot:
+    def pause(self, reason: str = "paused", *, cancel_pending: bool = False) -> RuntimeSnapshot:
         with self._lock:
             if self._mode != ControlMode.STOPPED:
                 self._mode = ControlMode.PAUSED
                 self._stop_reason = reason
+            if cancel_pending:
+                self.coordinator.bump_cancel(reason)
+            return self._emit_locked()
+
+    def set_speech_state(self, state: SpeechState) -> RuntimeSnapshot:
+        """Updates SPEECH state machine independently without mutating TASK ControlMode."""
+        with self._lock:
+            self._speech_state = state
+            return self._emit_locked()
+
+    def on_barge_in(self) -> RuntimeSnapshot:
+        """Barge-in flushes audio & moves SPEECH -> LISTENING; never alters TASK ControlMode."""
+        with self._lock:
+            self._speech_state = SpeechState.LISTENING
+            self.coordinator.trigger_barge_in()
             return self._emit_locked()
 
     def resume(self, *, by_user: bool = True, reason: str = "") -> Tuple[bool, RuntimeSnapshot]:
@@ -357,6 +384,7 @@ class RuntimeState:
             "display_backend": s.display_backend,
             "backend_label": "X11" if s.display_backend == "x11" else "Wayland (limited input)",
             "mode": s.mode.value,
+            "speech_state": s.speech_state.value,
             "stop_reason": s.stop_reason,
             "saved_desktop_consent": s.desktop_control_consent,
             "saved_screen_consent": s.screen_sharing_consent,

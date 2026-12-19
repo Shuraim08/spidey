@@ -25,7 +25,8 @@ from ubuntu_sky.conversation_manager import ConversationTurnManager, TurnIntent
 from ubuntu_sky.desktop_tools import DesktopActionExecutor
 from ubuntu_sky.gemini_live import SPIDEY_SYSTEM_PROMPT
 from ubuntu_sky.intent_router import derive_action_scope
-from ubuntu_sky.security import GenerationCoordinator
+from ubuntu_sky.runtime_state import ControlMode, RuntimeState, SpeechState
+from ubuntu_sky.security import ActionScopeKind, GenerationCoordinator
 from ubuntu_sky.task_manager import PersistentTaskManager
 from ubuntu_sky.wake_word import get_vosk_model_dir, is_vosk_model_installed
 
@@ -141,6 +142,7 @@ class LocalVoicePipelineManager:
         conversation_manager: Optional[ConversationTurnManager] = None,
         context_manager: Optional[ContextManager] = None,
         task_manager: Optional[PersistentTaskManager] = None,
+        runtime_state: Optional[RuntimeState] = None,
         backend_name: str = "x11",
         on_status: Optional[Callable[[str, str], None]] = None,
         on_transcript: Optional[Callable[[str, str], None]] = None,
@@ -160,6 +162,11 @@ class LocalVoicePipelineManager:
         self.conversation_manager = conversation_manager or ConversationTurnManager()
         self.context_manager = context_manager
         self.task_manager = task_manager or executor.task_manager
+        self.runtime_state: RuntimeState = (
+            runtime_state
+            or getattr(executor, "runtime_state", None)
+            or RuntimeState(backend_name, coordinator=self.coordinator)
+        )
         self.backend_name = backend_name
 
         self.on_status = on_status
@@ -211,6 +218,8 @@ class LocalVoicePipelineManager:
         self._stop_event.clear()
         self._cancel_turn.clear()
         self.coordinator.bump_session("local_pipeline_start")
+        self.runtime_state.resume(by_user=True)
+        self.runtime_state.set_speech_state(SpeechState.LISTENING)
         self.executor.clear_interrupt()
         self._connected = True
         self._session_started_mono = time.monotonic()
@@ -234,19 +243,55 @@ class LocalVoicePipelineManager:
     def emergency_stop(self) -> None:
         self._cancel_turn.set()
         self._tts.stop()
-        self.coordinator.trigger_stop("user_emergency_stop")
+        self.runtime_state.stop("user_emergency_stop")
+        self.runtime_state.set_speech_state(SpeechState.LISTENING if self._connected else SpeechState.IDLE)
         self.executor.interrupt("user_emergency_stop")
         if self.on_status:
             self.on_status("paused", "Emergency stop")
+
+    def pause_execution(self, reason: str = "paused_by_user") -> None:
+        self._cancel_turn.set()
+        self._tts.stop()
+        self.runtime_state.pause(reason, cancel_pending=True)
+        if hasattr(self.executor, "pause"):
+            self.executor.pause(reason)
+        if self.task_manager is not None:
+            self.task_manager.pause_active_task(reason)
+        if self.on_status:
+            self.on_status("paused", "Paused")
+
+    def resume_after_stop(self) -> None:
+        self._cancel_turn.clear()
+        self.runtime_state.resume(by_user=True)
+        self.executor.clear_interrupt()
+        if self.on_status:
+            self.on_status("idle", f"Ready ({self.provider.name})")
 
     def send_text(self, text: str) -> None:
         clean = (text or "").strip()
         if not clean:
             return
         self._last_user_activity_at = time.monotonic()
+        analysis = self.conversation_manager.analyze_utterance(
+            clean,
+            ai_speaking=self.speaker.playback_state()[0],
+            has_active_task=bool(self.task_manager and self.task_manager.get_active_task()),
+        )
+        if analysis.intent == TurnIntent.STOP_EXPLICIT:
+            self.emergency_stop()
+            return
+        if analysis.intent == TurnIntent.PAUSE_TASK:
+            self.pause_execution("paused_by_user")
+            return
+        if analysis.intent == TurnIntent.RESUME_TASK:
+            self.resume_after_stop()
+        elif (self.runtime_state.snapshot().mode == ControlMode.STOPPED) or self.coordinator.stopped:
+            scope = derive_action_scope(clean)
+            if scope.kind not in (ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY):
+                if self.on_transcript:
+                    self.on_transcript("spidey", "I'm stopped — say resume to continue.")
+                return
         self._cancel_turn.clear()
-        self.coordinator.clear_stop_explicit()
-        self.executor.clear_interrupt()
         try:
             self._queue.put_nowait({"type": "text", "text": clean})
         except queue.Full:
@@ -257,10 +302,15 @@ class LocalVoicePipelineManager:
             self.on_speech_state(res.speech_detected)
         if res.speech_detected or res.speech_started:
             self._last_user_activity_at = time.monotonic()
+        if res.speech_started:
+            self.runtime_state.set_speech_state(SpeechState.USER_SPEAKING)
         if res.barge_in_confirmed:
+            # Speech barge-in flushes playback audio only; never calls executor.interrupt().
             self._cancel_turn.set()
             self._tts.stop()
-            self.executor.interrupt("voice_barge_in")
+            self.runtime_state.on_barge_in()
+        if res.speech_ended:
+            self.runtime_state.set_speech_state(SpeechState.THINKING)
         if self._mic_muted:
             return
         if res.pcm_to_send:
@@ -324,6 +374,16 @@ class LocalVoicePipelineManager:
         if analysis.intent == TurnIntent.STOP_EXPLICIT:
             self.emergency_stop()
             return
+        if analysis.intent == TurnIntent.PAUSE_TASK:
+            self.pause_execution("paused_by_user")
+            return
+        if analysis.intent == TurnIntent.RESUME_TASK:
+            self.resume_after_stop()
+        elif (self.runtime_state.snapshot().mode == ControlMode.STOPPED) or self.coordinator.stopped:
+            if scope.kind not in (ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY):
+                if self.on_transcript:
+                    self.on_transcript("spidey", "I'm stopped — say resume to continue.")
+                return
 
         if self.context_manager is not None:
             self.context_manager.record_user_turn(text)

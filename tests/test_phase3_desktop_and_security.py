@@ -331,7 +331,10 @@ def test_u04_stop_preempts_queued_executing_confirm_delayed_and_audio_100x(tmp_p
         assert ctrl.press_key.call_count == i
         assert mgr.coordinator.should_suppress_audio(pre_tok.cancel_gen) is True
 
-        # 2) Pre-captured token STILL fails cleanly even after a brand new turn starts
+        # 2) Pre-captured token STILL fails cleanly, and non-resume action stays stopped until explicit resume
+        mgr.send_text("Press tab now")
+        assert ex.coordinator.stopped is True
+        mgr.send_text("resume")
         mgr.send_text("Press tab now")
         late_res = ex.execute("press_key", {"key": "enter"}, token=pre_tok)
         assert late_res["status"] == "interrupted"

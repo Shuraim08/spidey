@@ -194,6 +194,22 @@ class DesktopActionExecutor:
     def set_local_only(self, enabled: bool) -> None:
         self._local_only = bool(enabled)
 
+    def pause(self, reason: str = "paused") -> None:
+        """Pauses active execution without entering STOPPED (keeps task progress)."""
+        self.runtime_state.pause(reason, cancel_pending=True)
+        self.mutation_queue.cancel_and_drain(reason)
+        self.approvals.revoke_all()
+        if self.input_ctrl is not None and hasattr(self.input_ctrl, "release_all"):
+            try:
+                self.input_ctrl.release_all()
+            except Exception:
+                log.exception("Could not release held native desktop input during pause.")
+        if self.task_manager is not None:
+            try:
+                self.task_manager.pause_active_task(reason)
+            except Exception:
+                pass
+
     def interrupt(self, reason: str = "interrupted") -> None:
         """Signals immediate cancellation without deleting unfinished tasks."""
         self.cancel_event.set()

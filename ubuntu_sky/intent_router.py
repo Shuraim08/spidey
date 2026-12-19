@@ -286,7 +286,7 @@ class IntentRouter:
     def try_handle_locally(self, text: str, scope: ActionScope, token: CancelToken) -> Optional[LocalRouteOutcome]:
         """Handles purely local navigation/switch/query/open intents synchronously without starting Gemini."""
         if scope.kind == ActionScopeKind.STOP_ONLY:
-            self.coord.trigger_stop("local_stop_command")
+            self.runtime_state.stop("local_stop_command")
             return LocalRouteOutcome(True, "Stopped.", {"status": "interrupted"})
 
         if scope.kind == ActionScopeKind.LOCAL_QUERY:

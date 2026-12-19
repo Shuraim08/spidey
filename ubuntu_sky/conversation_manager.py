@@ -173,6 +173,12 @@ _RESUME_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXPLICIT_RESUME_ONLY_RE = re.compile(
+    r"^(?:(?:hey )?spidey[, ]+)?(?:please )?(?:resume|continue|proceed|go on|keep going|carry on|"
+    r"resume (?:the )?(?:previous )?task|aage badho|chalu rakho|wapas shuru|जारी रखो|आगे बढ़ो|جاری رکھو|آگے بڑھو)[.!?]*$",
+    re.IGNORECASE,
+)
+
 _QUERY_TASK_RE = re.compile(
     r"\b(?:where were we|what were you doing|what is still remaining|what's remaining|what is left|what's left|task status|kahan the|kya kar rahe the|kya bacha)\b|(?:कहाँ थे|क्या बाकी है|کہاں تھے|کیا باقی ہے)",
     re.IGNORECASE,
@@ -310,7 +316,7 @@ class ConversationTurnManager:
                 effective_clause=raw,
             )
 
-        if has_active_task and _RESUME_RE.search(clean):
+        if (has_active_task and _RESUME_RE.search(clean)) or _EXPLICIT_RESUME_ONLY_RE.match(clean):
             return IntentAnalysis(
                 intent=TurnIntent.RESUME_TASK,
                 recommended_eot_ms=620,

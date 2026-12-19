@@ -85,6 +85,7 @@ def main() -> int:
             "  voice      Launch/wake SPIDEY and start voice conversation\n"
             "  mute       Toggle microphone mute\n"
             "  stop       Immediately stop current task and flush audio\n"
+            "  resume     Explicitly resume execution after stop/pause\n"
             "  switch     Switch locally to an existing window without opening or calling cloud AI\n"
             "  workspace  Switch to numbered workspace (1-based)\n"
             "  history    Open SPIDEY conversation history\n"
@@ -178,6 +179,7 @@ def main() -> int:
         "start": ("start_voice", ["--voice"]),
         "mute": ("toggle_mute", ["--mute"]),
         "stop": ("stop_task", []),
+        "resume": ("resume_task", []),
         "history": ("history", ["--history"]),
         "settings": ("settings", ["--settings"]),
         "quit": ("quit", []),
@@ -207,7 +209,7 @@ def main() -> int:
     if resp is not None:
         return 0
 
-    if ipc_cmd in ("stop_task", "quit"):
+    if ipc_cmd in ("stop_task", "resume_task", "quit"):
         return 0
 
     # Avoid spawning app on unexpected IPC failure for non-launch commands if socket file existed
