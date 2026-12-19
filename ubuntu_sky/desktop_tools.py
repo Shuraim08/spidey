@@ -148,6 +148,8 @@ class DesktopActionExecutor:
         self._clipboard_set_at: Optional[float] = None
         # Turn in which browser_query confirmed the requested tab does not exist.
         self._tab_missing_turn: Optional[str] = None
+        # app name -> (window handle, when SPIDEY opened it)
+        self._recent_launch: Dict[str, Tuple[str, float]] = {}
         self.input_ctrl = input_ctrl
         self.screen_cap = screen_cap
 
@@ -513,6 +515,21 @@ class DesktopActionExecutor:
             return f"{win.wm_class} {win.app_id or ''}" if win is not None else ""
         except Exception:
             return ""
+
+    def _reuse_recent_launch(self, app_name: str, tok: CancelToken) -> Optional[Dict[str, Any]]:
+        rec = self._recent_launch.get(app_name.strip().lower())
+        if rec is None or time.monotonic() - rec[1] > 30.0:
+            return None
+        handle = rec[0]
+        snap = self.router._fresh_snapshot(tok)[0] if self.router is not None else None
+        if snap is None or snap.window_by_id(handle) is None:
+            self._recent_launch.pop(app_name.strip().lower(), None)
+            return None
+        res = self.router.activate_handle_verified(handle, expected_app_id=None, token=tok)
+        if res.get("status") not in ("verified", "already_active"):
+            return None
+        return {**res, "handle": handle, "reused_window": True,
+                "message": f"{app_name} was opened a moment ago; focused that window instead of opening another."}
 
     def _rebind_surface(self, token: CancelToken) -> None:
         """SPIDEY's own key, shortcut or click may legitimately bring up a new window (a Save
@@ -1047,6 +1064,11 @@ class DesktopActionExecutor:
                 if not self.allow_desktop_control:
                     return {"status": "denied", "message": "Desktop control is disabled."}
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status="attempted", target_ref=app_name)
+                # 0) SPIDEY opened this app moments ago: focus that window instead of a second copy
+                # (live test A2: three Calculator windows from three open_application calls).
+                reused = self._reuse_recent_launch(app_name, tok)
+                if reused is not None:
+                    return reused
                 # 1) Check if already open first (focus existing window without duplicating)
                 res = None
                 if self.bridge.desktop_connected or self.router.native_desktop is not None:
@@ -1071,6 +1093,8 @@ class DesktopActionExecutor:
                             subprocess.Popen(["gtk-launch", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                             res = {"status": "dispatched", "launched": target, "message": "Launched desktop entry."}
                 st = res.get("status", "failed")
+                if st in ("verified", "already_active") and res.get("handle"):
+                    self._recent_launch[app_name.strip().lower()] = (str(res["handle"]), time.monotonic())
                 life_st = "verified" if st in ("verified", "already_active") else ("dispatched" if st == "dispatched" else st)
                 self._emit_lifecycle(token=tok, task_id=task_id, step_index=step_index, kind="launch", summary=f"Open {app_name}", status=life_st, target_ref=app_name, result=res)
                 return res

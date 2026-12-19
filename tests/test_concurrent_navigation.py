@@ -202,11 +202,20 @@ class NavigationTests(unittest.TestCase):
         self.b.request_browser.assert_not_called()
         self.launch.assert_called_once()
 
-    def test_ambiguous_window(self):
-        self.publish(windows=(9, 10))
-        self.assertEqual(self.tool()["status"], "ambiguous")
-        self.b.request_browser.assert_not_called()
+    def test_two_chrome_windows_use_the_most_recently_active_one(self):
+        # Live test C4: with two Chrome windows and none in front, refusing left the search
+        # undone. The tab opens in the background of the most recently used window instead.
+        self.b.browser.update_profile_snapshot(
+            profile_id="p", profile_alias="main", epoch="one", extension_id="ext",
+            background_navigation=True, raw_tabs=[
+                {"id": 1, "windowId": 9, "active": True, "windowFocused": False, "lastActiveTs": 100.0},
+                {"id": 2, "windowId": 10, "active": True, "windowFocused": False, "lastActiveTs": 200.0}])
+        self.b.request_browser.return_value = {
+            "status": "verified", "effect": "url_loaded", "tabId": 22, "windowId": 10}
+        self.assertEqual(self.tool()["status"], "verified")
+        self.assertEqual(self.b.request_browser.call_args.args[2]["windowId"], 10)
         self.launch.assert_not_called()
+        self.assertEqual(self.ctrl.method_calls, [])    # never types into the user's tab
 
     def test_no_action_under_lock_or_revoked_consent(self):
         self.d.snapshot.return_value = replace(snapshot(), locked=True)

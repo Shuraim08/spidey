@@ -6,6 +6,7 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -1316,11 +1317,19 @@ class SpideyApp(QtCore.QObject):
         turn_id = self.coordinator.begin_user_turn(clear_stop=False)
         scope = derive_action_scope(clean, turn_id=turn_id)
 
-        if clean.lower() in ("resume", "continue") and self.live is None:
-            self.runtime_state.resume(by_user=True)
-            if self.executor is not None:
-                self.executor.clear_interrupt()
+        if re.fullmatch(r"(?:(?:hey\s+)?spidey[,\s]+)?(?:please\s+)?(?:resume|continue)[.!]?", clean, re.I):
+            # Typed resume is an explicit user action, with or without a live session
+            # (live test D2: it used to be refused with "say resume to continue").
+            if self.live is not None:
+                self.live.resume_after_stop()
+            else:
+                self.runtime_state.resume(by_user=True)
+                if self.executor is not None:
+                    self.executor.clear_interrupt()
             self.window.append_feed("spidey", "Resumed.")
+            if self.live is None:
+                return
+            self.live.send_text(clean)       # let SPIDEY continue the interrupted task
             return
 
         if (

@@ -57,7 +57,8 @@ Desktop, Workspace, Browser & Task Rules:
 - Copy is verified only when the clipboard actually changed. Paste and typing are only dispatched: look at a fresh frame of the destination before saying it worked. If the user said not to send or submit, never press Enter or a send button; Enter will be refused. Advance a task step only after a verified tool result in this turn.
 - To go to a site or tab: first check with browser_query. If it returns not_found, open the site once with open_browser_tab(url) instead of trying other tools.
 - Do exactly ONE desktop action per tool call and wait for its result before the next; parallel actions are rejected. To enter text or numbers, focus the field (one click or the app's shortcut) and use type_text; never press on-screen keypad buttons one by one (e.g. for a calculator, type "12*8" with press_enter=true). Use paste_from_clipboard only to paste text that was just copied for this task or when the user asks to paste.
-- Never state a result (a number, a sent message, a finished step) unless the latest screenshot shows it.
+- Never state a result (a number, a sent message, a finished step) unless the latest screenshot shows it. A tool status of denied, needs_replan, rejected, error, failed, not_found or outcome_unknown means it did NOT happen: say so and try another way.
+- Screen sharing is on whenever the capability summary says "enabled and streaming". Never ask the user to enable it then; if you cannot find something on screen, say what you do see.
 - Desktop tool results usually include a screenshot taken right after the action. Use that screenshot, not an earlier frame, to decide whether the action worked and where to click next. If a click returns needs_replan with stale_target, the screen moved under the target: look at the attached screenshot and choose the target again; do not repeat the same coordinates blindly.
 - Wait for tool evidence before announcing success. Report only a verified effect. url_loaded means the requested address loaded, not that results or a video were seen. tab_created means a new tab exists. For dispatched or outcome_unknown tell the user the result is unconfirmed. Never repeat creation, use a GUI fallback, or mark the task complete on uncertainty.
 - Use raw mouse, keyboard, and clipboard tools for interactions that semantic tools cannot perform.
@@ -180,6 +181,8 @@ class GeminiLiveSessionManager:
         # One desktop action at a time: (call_id, started_monotonic) of the action whose
         # result and screenshot the model has not received yet.
         self._action_in_flight: Optional[Tuple[str, float]] = None
+        self._turn_last_action: Optional[Tuple[str, str]] = None
+        self._turn_spoken = ""
         self._local_speech_active = False
         self._voice_destination = None
         self._confirmed_destination = None
@@ -298,6 +301,9 @@ class GeminiLiveSessionManager:
                 and scope.kind not in (ActionScopeKind.STOP_ONLY, ActionScopeKind.LOCAL_QUERY, ActionScopeKind.CHAT_ONLY)):
             self.runtime_state.resume(by_user=True, reason="new_instruction")
             log.info("Pause (%s) ended by a new user instruction.", snap.stop_reason or "paused")
+            # Send now, not after the debounce: Gemini may answer this instruction within
+            # milliseconds and must not still believe it is paused (live test D3).
+            self.notify_capabilities_changed()
 
     def pause_execution(self, reason: str = "paused_by_user") -> None:
         """Pauses active execution/task without entering STOPPED (preserves completed_steps)."""
@@ -1052,12 +1058,15 @@ class GeminiLiveSessionManager:
                                     self.speaker.write(inline.data)
 
                     out_tr = getattr(sc, "output_transcription", None)
+                    if out_tr and getattr(out_tr, "text", None):
+                        self._turn_spoken += out_tr.text
                     if not unconfirmed_navigation and out_tr and getattr(out_tr, "text", None):
                         if self.context_manager is not None:
                             self.context_manager.record_assistant_chunk(out_tr.text)
                         self._emit_transcript("spidey", out_tr.text)
 
                     if getattr(sc, "turn_complete", False):
+                        self._flag_unconfirmed_claim()
                         if unconfirmed_navigation and not self.coordinator.stopped:
                             self._emit_transcript(
                                 "spidey", "I have no confirmation for that browser request. Check the tab before retrying.")
@@ -1094,6 +1103,23 @@ class GeminiLiveSessionManager:
         "desktop_query", "browser_query", "find_existing_window", "get_desktop_state",
         "get_screen_info", "read_clipboard", "manage_task", "task_control", "wait_seconds", "guide",
     })
+
+    _FAILED_STATUSES = frozenset({"denied", "needs_replan", "rejected", "error", "failed", "interrupted",
+                                  "outcome_unknown", "not_found", "unavailable", "unsupported"})
+    _SUCCESS_CLAIM_RE = re.compile(
+        r"\b(?:done|i've|i have|typed|clicked|saved|opened|compiled|executed|submitted|sent|pasted|"
+        r"kar diya|kar di|kar diye|ho gaya|ho gayi|likh diya|khol diya|daal diya|save kar)\b", re.I)
+
+    def _flag_unconfirmed_claim(self) -> None:
+        """Gemini sometimes says "done" after an action failed. The local result is the record:
+        show a visible note so the user is not misled (live tests A2, B4, B5, C7)."""
+        last, spoken = self._turn_last_action, self._turn_spoken
+        self._turn_last_action, self._turn_spoken = None, ""
+        if last is None or last[1] not in self._FAILED_STATUSES or not self._SUCCESS_CLAIM_RE.search(spoken):
+            return
+        log.warning("Model claimed success but the last action %s returned %s.", last[0], last[1])
+        self._emit_transcript("spidey", f"\u26a0 Not confirmed: my last action ({last[0]}) returned "
+                                        f"'{last[1]}'. Please check the screen.")
 
     def _is_mutating_tool(self, name: str) -> bool:
         return name not in self._PASSIVE_TOOLS
@@ -1264,6 +1290,8 @@ class GeminiLiveSessionManager:
         if self._action_in_flight is not None and self._action_in_flight[0] == (call_id or tok.request_id):
             self._action_in_flight = None
         log.info("Tool result: %s -> %s%s", name, result.get("status"), " (+screenshot)" if frame_jpeg and sent else "")
+        if self._is_mutating_tool(name):
+            self._turn_last_action = (name, str(result.get("status", "")))
         if frame_jpeg and sent:
             self._last_tool_frame_at = time.monotonic()
             self.executor.frame_ledger.record_sent_jpeg(frame_jpeg)

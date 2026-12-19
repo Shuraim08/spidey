@@ -225,7 +225,13 @@ class BrowserBridgeState:
                 return None
             choices = focused or windows
             if len(choices) != 1:
-                return "ambiguous"
+                # Several Chrome windows and none in front (e.g. the request was typed in SPIDEY's
+                # own window): use the window whose tab was used most recently. The new tab opens
+                # in the background either way, so the user's current tab is never touched.
+                latest = max((t for t in self._tabs.values()
+                              if (t.profile_id, t.window_id, t.epoch) in choices),
+                             key=lambda t: (t.last_active_ts, t.window_id))
+                choices = {(latest.profile_id, latest.window_id, latest.epoch)}
             target = next(iter(choices))
             if not self._profiles.get(target[0], {}).get("background_navigation"):
                 return None

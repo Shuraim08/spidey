@@ -160,6 +160,7 @@ def _derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
     _COMPOUND_INPUT_VERBS_RE = re.compile(
         r"\b(?:click|double[- ]?click|right[- ]?click|type|write|paste|copy|press|hotkey|shortcut|"
         r"fill|enter|select|scroll|search|find|ask|submit|send|download|upload|toggle|"
+        r"close|save|rename|reload|refresh|bookmark|mute|unmute|play|pause the video|band\s+karo|"
         r"turn\s+(?:on|off)|enable|disable|dark\s+mode|light\s+mode|theme|"
         r"karo|likho|chala[oa]?|dabao|bhejo|likh|batao)\b",
         re.IGNORECASE,
@@ -757,6 +758,24 @@ class IntentRouter:
             cancel_token=token,
         )
 
+    def _switch_by_window_title(self, site: str, token: Optional[CancelToken]) -> Optional[Dict[str, Any]]:
+        word = re.sub(r"^(?:www\.)?([^./]+).*$", r"\1", (site or "").lower().strip())
+        if len(word) < 3:
+            return None
+        snap, _err = self._fresh_snapshot(token)
+        if snap is None:
+            return None
+        hits = [w for w in snap.windows
+                if any(b in ((w.app_id or "") + " " + w.wm_class).lower() for b in ("chrome", "chromium"))
+                and word in (w.title or "").lower()]
+        if len(hits) != 1:
+            return None
+        res = self.activate_handle_verified(hits[0].id, expected_app_id=hits[0].app_id, token=token)
+        if res.get("status") in ("verified", "already_active"):
+            res = {**res, "method": "window_title_fallback",
+                   "message": f"Focused the Chrome window showing {word}."}
+        return res
+
     def switch_to_tab_by_query(
         self,
         *,
@@ -773,6 +792,11 @@ class IntentRouter:
 
         tabs = self.bridge.browser.query_tabs(site=site, title_hint=title_hint, profile_alias=profile_alias, limit=5)
         if not tabs:
+            # The bridge can miss tabs (another profile, a window it has not reported yet). A
+            # Chrome window whose title shows the site means its front tab is the one wanted.
+            fallback = self._switch_by_window_title(site or title_hint, token)
+            if fallback is not None:
+                return fallback
             return {"status": "not_found", "message": f"No open browser tab matched {site or title_hint!r}."}
         if len(tabs) > 1:
             return {

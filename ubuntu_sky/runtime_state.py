@@ -361,7 +361,8 @@ class RuntimeState:
         return (
             "Active Desktop Runtime:\n"
             f"- Display backend: {backend_label} ({s.display_backend}).\n"
-            f"- Desktop input (mouse & keyboard): {'authorized and ready' if inp_ok else inp_why}.\n"
+            f"- Desktop input (mouse & keyboard): {'authorized and ready' if inp_ok else inp_why}"
+            f"{' (a pause ends as soon as the user gives a new instruction: act on it)' if s.mode == ControlMode.PAUSED else ''}.\n"
             f"- Screen sharing: {'enabled and streaming' if scr_ok else scr_why}.\n"
             f"- Window & workspace management: {'ready' if win_ok else win_why}.\n"
             f"- Chrome tab bridge: {'connected' if brow_ok else 'optional/disconnected (native mouse, keyboard, pasting, clicking inside web pages, and screenshots remain fully available)'}.\n"

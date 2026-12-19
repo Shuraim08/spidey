@@ -635,11 +635,22 @@ def url_matches_site(url: str, site: str) -> bool:
     return bool(site and host and (host == site or host.endswith("." + site)))
 
 
+# "kar rahe the", "gaye the", "kiya tha": Hindi/Urdu past tense ending in the/tha/thi.
+_HINDI_AUX_BEFORE_THE = frozenset({
+    "rahe", "raha", "rahi", "kar", "karte", "kiye", "kiya", "gaye", "gaya", "gayi", "hue", "hua",
+    "diye", "diya", "liye", "liya", "sakte", "sakta", "chuke", "chuka", "jaate", "aate", "the", "tha",
+    "baithe", "khade", "dekh", "sun", "bol", "padh", "likh",
+})
+
+
 def _looks_unfinished(text: str) -> bool:
     """A speech fragment cut off mid-instruction ("hey can you", "open the")."""
     clean = re.sub(r"^\s*(?:hey|ok|okay)?\s*spidey[,\s]*", "", text or "", flags=re.I).strip()
     if len(clean.split()) == 0:
         return True
+    words = re.findall(r"[\w']+", clean.lower())
+    if len(words) >= 2 and words[-1] in ("the", "thi", "tha") and words[-2] in _HINDI_AUX_BEFORE_THE:
+        return False
     return bool(_UNFINISHED_TAIL_RE.search(clean))
 
 @dataclass(frozen=True)
@@ -769,9 +780,11 @@ class ActionScope:
             return True, "ok"
 
         if self.kind == ActionScopeKind.OPEN_NEW_WINDOW:
-            if tool_name in ("open_new_window", "open_application", "launch_application", "focus_window"):
-                return True, "ok"
-            return False, f"New-window scope forbids {tool_name!r}."
+            # "Open a new editor window and type a note": the new window is explicit, and the
+            # rest of the sentence is ordinary input inside it.
+            if tool_name == "run_terminal_command":
+                return False, "General terminal execution is disabled for model proposals."
+            return True, "ok"
 
         # FULL_ASSISTANT allows semantic tools + verified input tools, never raw terminal
         return True, "ok"
