@@ -10,7 +10,7 @@ import re
 import shutil
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from google import genai
 from google.genai import types
@@ -55,6 +55,8 @@ Desktop, Workspace, Browser & Task Rules:
 - ONLY when opening a NEW URL, blank tab, or web search, use a single call to `open_browser_tab`, `open_url`, or `search_web(engine="youtube", query=...)` directly—never focus Chrome, click, type, or press Ctrl+T/Ctrl+L just to open a new URL or tab, so any unrelated active tab stays undisturbed.
 - On needs_replan keep the task, observe fresh state and reacquire its intended target without typing into an unrelated field. If a foreground target is ambiguous, ask for clarification. Ordinary pointer movement and typing do not mean STOP.
 - Copy is verified only when the clipboard actually changed. Paste and typing are only dispatched: look at a fresh frame of the destination before saying it worked. If the user said not to send or submit, never press Enter or a send button; Enter will be refused. Advance a task step only after a verified tool result in this turn.
+- Do exactly ONE desktop action per tool call and wait for its result before the next; parallel actions are rejected. To enter text or numbers, focus the field (one click or the app's shortcut) and use type_text; never press on-screen keypad buttons one by one (e.g. for a calculator, type "12*8" with press_enter=true). Use paste_from_clipboard only to paste text that was just copied for this task or when the user asks to paste.
+- Never state a result (a number, a sent message, a finished step) unless the latest screenshot shows it.
 - Desktop tool results usually include a screenshot taken right after the action. Use that screenshot, not an earlier frame, to decide whether the action worked and where to click next. If a click returns needs_replan with stale_target, the screen moved under the target: look at the attached screenshot and choose the target again; do not repeat the same coordinates blindly.
 - Wait for tool evidence before announcing success. Report only a verified effect. url_loaded means the requested address loaded, not that results or a video were seen. tab_created means a new tab exists. For dispatched or outcome_unknown tell the user the result is unconfirmed. Never repeat creation, use a GUI fallback, or mark the task complete on uncertainty.
 - Use raw mouse, keyboard, and clipboard tools for interactions that semantic tools cannot perform.
@@ -174,6 +176,9 @@ class GeminiLiveSessionManager:
         # judges the outcome from the screen as it is now (disabled automatically if rejected).
         self._tool_frames_supported = bool(getattr(config, "attach_tool_frames", True))
         self._last_tool_frame_at = 0.0
+        # One desktop action at a time: (call_id, started_monotonic) of the action whose
+        # result and screenshot the model has not received yet.
+        self._action_in_flight: Optional[Tuple[str, float]] = None
         self._local_speech_active = False
         self._voice_destination = None
         self._confirmed_destination = None
@@ -1070,6 +1075,24 @@ class GeminiLiveSessionManager:
         "read_clipboard", "manage_task", "task_control",
     })
 
+    _PASSIVE_TOOLS = frozenset({
+        "desktop_query", "browser_query", "find_existing_window", "get_desktop_state",
+        "get_screen_info", "read_clipboard", "manage_task", "task_control", "wait_seconds", "guide",
+    })
+
+    def _is_mutating_tool(self, name: str) -> bool:
+        return name not in self._PASSIVE_TOOLS
+
+    def _other_action_in_flight(self, call_key: str) -> bool:
+        cur = self._action_in_flight
+        if cur is None or cur[0] == call_key:
+            return False
+        if time.monotonic() - cur[1] > 20.0:
+            # Safety valve: never let a lost completion block all later actions.
+            self._action_in_flight = None
+            return False
+        return True
+
     def _should_attach_tool_frame(self, name: str, result: Dict[str, Any], tok: CancelToken) -> bool:
         return bool(
             self._tool_frames_supported
@@ -1165,7 +1188,16 @@ class GeminiLiveSessionManager:
             cur_scope.turn_id and cur_scope.turn_id != turn_id
         ):
             result = {"status": "denied", "message": "Wait for a complete current instruction. No action taken."}
+        elif self._is_mutating_tool(name) and self._other_action_in_flight(call_id or tok.request_id):
+            # Gemini can propose several actions in one burst (click + paste + type within
+            # milliseconds). Later steps must be chosen from the result of the earlier one.
+            result = {"status": "rejected", "rejected_parallel": True, "message": (
+                "Nothing was done. Another desktop action is still running. Do ONE action, wait for its "
+                "result and screenshot, then decide the next step.")}
+            log.info("Rejected parallel desktop action %s while another is in flight.", name)
         else:
+            if self._is_mutating_tool(name):
+                self._action_in_flight = (call_id or tok.request_id, time.monotonic())
             fut = self.executor.execute_async(
                 name,
                 args,
@@ -1214,6 +1246,9 @@ class GeminiLiveSessionManager:
                     await session.send_tool_response(function_responses=[
                         types.FunctionResponse(id=call.id, name=call.name, response=result)])
                     sent = True
+        if self._action_in_flight is not None and self._action_in_flight[0] == (call_id or tok.request_id):
+            self._action_in_flight = None
+        log.info("Tool result: %s -> %s%s", name, result.get("status"), " (+screenshot)" if frame_jpeg and sent else "")
         if frame_jpeg and sent:
             self._last_tool_frame_at = time.monotonic()
             self.executor.frame_ledger.record_sent_jpeg(frame_jpeg)

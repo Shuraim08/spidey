@@ -271,3 +271,65 @@ def test_tool_schemas_offer_no_model_side_confirmation_flag():
     assert checked >= 20  # the check really inspected the tool schemas
     type_text = next(d for d in decls if d.name == "type_text")
     assert set(type_text.parameters.properties) == {"text", "press_enter"}
+
+
+# ---------------------------------------------------------------- live failure 21:11:40 (calculator "9 mod x")
+
+def test_burst_of_actions_runs_only_the_first(rig):
+    """Live log: click_at, paste_from_clipboard and type_text arrived within 52 ms, before any
+    result. Only the first may run; the model must decide the next step from its result."""
+    ex, ctrl, cap, coord, rt = rig
+    ctrl.type_text.return_value = 4
+    live = make_live(ex, coord, rt, cap)
+    live._current_user_utterance = "calculate 12 times 8"
+    sent = {}
+
+    async def send(**kw):
+        r = kw["function_responses"][0]
+        sent[r.id] = r.response
+
+    session = SimpleNamespace(send_tool_response=send)
+
+    async def burst():
+        await asyncio.gather(*[
+            live._handle_tool_call(session, SimpleNamespace(id=cid, name=n, args=a))
+            for cid, n, a in (("c1", "click_at", {"x": 500, "y": 500}),
+                              ("c2", "paste_from_clipboard", {}),
+                              ("c3", "type_text", {"text": "12*8", "press_enter": True}))])
+
+    try:
+        asyncio.run(burst())
+        assert sent["c1"]["status"] == "dispatched"
+        assert sent["c2"].get("rejected_parallel") and sent["c3"].get("rejected_parallel")
+        ctrl.click.assert_called_once()
+        ctrl.hotkey.assert_not_called()      # no Ctrl+V
+        ctrl.type_text.assert_not_called()
+        # Once the first result is delivered, the next single action runs normally.
+        asyncio.run(live._handle_tool_call(session, SimpleNamespace(
+            id="c4", name="type_text", args={"text": "12*8", "press_enter": True})))
+        assert sent["c4"]["status"] == "dispatched"
+        ctrl.type_text.assert_called_once()
+    finally:
+        live._unsub_runtime_state()
+
+
+def test_paste_never_injects_the_users_own_clipboard(rig):
+    ex, ctrl, cap, coord, rt = rig
+    res = ex.execute("paste_from_clipboard", {}, token=coord.make_token(turn_id="t1"),
+                     scope=derive_action_scope("calculate 12 times 8", turn_id="t1"))
+    assert res["status"] == "denied" and "type_text" in res["message"]
+    ctrl.hotkey.assert_not_called()
+    # The user explicitly asks to paste: allowed.
+    res = ex.execute("paste_from_clipboard", {}, token=coord.make_token(turn_id="t2"),
+                     scope=derive_action_scope("paste it into the text box", turn_id="t2"))
+    assert res["status"] == "dispatched"
+
+
+def test_paste_allowed_after_spidey_wrote_the_clipboard(rig):
+    ex, ctrl, cap, coord, rt = rig
+    ex.clipboard_write = lambda text: None
+    ex.execute("write_clipboard", {"text": "prompt"}, token=coord.make_token(turn_id="t1"),
+               scope=derive_action_scope("move the prompt to antigravity", turn_id="t1"))
+    res = ex.execute("paste_from_clipboard", {}, token=coord.make_token(turn_id="t1"),
+                     scope=derive_action_scope("move the prompt to antigravity", turn_id="t1"))
+    assert res["status"] == "dispatched"

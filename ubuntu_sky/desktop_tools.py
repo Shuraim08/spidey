@@ -142,6 +142,8 @@ class DesktopActionExecutor:
         self._screen_cap: Optional[ScreenCapture] = None
         # What the model last saw; used to refuse clicks on a screen that changed since.
         self.frame_ledger = FrameLedger()
+        # When SPIDEY itself last put text on the clipboard (copy or write).
+        self._clipboard_set_at: Optional[float] = None
         self.input_ctrl = input_ctrl
         self.screen_cap = screen_cap
 
@@ -1406,6 +1408,7 @@ class DesktopActionExecutor:
                 if after and before is not None and after != before:
                     res = {"status": "verified", "text": after, "characters": len(after),
                            "message": "Clipboard changed to the copied text."}
+                    self._clipboard_set_at = time.monotonic()
                     life = "verified"
                 elif after and before is None:
                     res = {"status": "outcome_unknown", "text": after, "characters": len(after),
@@ -1442,11 +1445,21 @@ class DesktopActionExecutor:
                         )
                 except Exception as exc:
                     return {"status": "error", "message": f"Could not write to the system clipboard: {exc}"}
+                self._clipboard_set_at = time.monotonic()
                 if bool(args.get("paste", False)):
                     return self._paste(tok, task_id, step_index, effective_scope, characters=len(text))
                 return {"status": "verified", "characters": len(text), "message": "Clipboard written. Nothing pasted."}
 
             if name == "paste_from_clipboard":
+                asked = bool(effective_scope is not None and re.search(
+                    r"\b(?:paste|clipboard|copied)\b", effective_scope.trusted_text or "", re.I))
+                recent = self._clipboard_set_at is not None and time.monotonic() - self._clipboard_set_at <= 600.0
+                if not asked and not recent:
+                    # The clipboard holds whatever the user last copied. Never use it as a way
+                    # to enter text the model wants to type.
+                    return {"status": "denied", "message": (
+                        "Nothing pasted: the clipboard holds the user's own content and nothing was copied for "
+                        "this task. Use type_text to enter text.")}
                 return self._paste(tok, task_id, step_index, effective_scope)
 
             if name == "wait_seconds":
@@ -1935,7 +1948,7 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
         ),
         types.FunctionDeclaration(
             name="paste_from_clipboard",
-            description="Paste the current system clipboard contents into the focused application.",
+            description="Paste text that was just copied for this task (or when the user asks to paste) into the focused field. Not a way to enter new text: use type_text for that.",
             behavior=behavior,
             parameters={"type": "OBJECT", "properties": {}},
         ),
