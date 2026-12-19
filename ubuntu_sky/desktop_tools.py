@@ -27,6 +27,7 @@ from ubuntu_sky.frame_ledger import FrameLedger
 from ubuntu_sky.intent_router import IntentRouter
 from ubuntu_sky.runtime_state import ControlMode, RuntimeState
 from ubuntu_sky.security import (
+    url_matches_site,
     ActionScope,
     ActionScopeKind,
     ApprovalStore,
@@ -144,6 +145,8 @@ class DesktopActionExecutor:
         self.frame_ledger = FrameLedger()
         # When SPIDEY itself last put text on the clipboard (copy or write).
         self._clipboard_set_at: Optional[float] = None
+        # Turn in which browser_query confirmed the requested tab does not exist.
+        self._tab_missing_turn: Optional[str] = None
         self.input_ctrl = input_ctrl
         self.screen_cap = screen_cap
 
@@ -632,6 +635,14 @@ class DesktopActionExecutor:
         effective_scope = scope or self._active_scope
         if effective_scope is not None:
             allowed, deny_reason = effective_scope.allows(name, args)
+            if (not allowed and effective_scope.kind == ActionScopeKind.BROWSER_TAB_ONLY
+                    and name in ("open_browser_tab", "open_url")
+                    and self._tab_missing_turn == tok.turn_id
+                    and url_matches_site(str(args.get("url", "")), effective_scope.target_site)):
+                # "Go to YouTube" when this turn already confirmed there is no YouTube tab:
+                # opening it once is what the user asked for, not a duplicate.
+                allowed = True
+                log.info("Opening %s: no existing tab was found this turn.", effective_scope.target_site)
             if not allowed:
                 log.warning(
                     "Scope %s denied tool %s: %s",
@@ -648,7 +659,10 @@ class DesktopActionExecutor:
 
         # Read-only queries run safely without _exec_lock (and never count toward TurnLoopGuard)
         if name in ("desktop_query", "browser_query", "find_existing_window", "get_desktop_state", "get_screen_info", "read_clipboard"):
-            return self._execute_read_only(name, args, tok)
+            res = self._execute_read_only(name, args, tok)
+            if name == "browser_query" and isinstance(res, dict) and res.get("status") == "not_found":
+                self._tab_missing_turn = tok.turn_id
+            return res
 
         if not is_read_only and name not in ("task_control", "manage_task"):
             guard_msg = self.loop_guard.record_and_check(tok.turn_id, name, args)

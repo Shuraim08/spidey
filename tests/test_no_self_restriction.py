@@ -26,10 +26,10 @@ def test_follow_up_sentences_may_act_inside_open_apps(text):
 
 
 @pytest.mark.parametrize("text", FOLLOW_UPS)
-def test_follow_ups_still_cannot_open_new_things(text):
+def test_follow_ups_cannot_create_windows_or_workspaces(text):
     scope = derive_action_scope(text)
     if scope.kind == ActionScopeKind.CHAT_ONLY:
-        for tool in ("open_application", "open_url", "open_browser_tab", "open_new_window", "search_web"):
+        for tool in ("open_new_window", "create_workspace"):
             assert not scope.allows(tool, {})[0], (text, tool)
 
 
@@ -91,5 +91,64 @@ def test_loop_guard_never_disables_desktop_control():
             ex.execute("scroll_at", {"x": 500, "y": 500, "dy": -3}, token=coord.make_token(turn_id="t"))
         assert rt.snapshot().mode == ControlMode.RUNNING
         assert ex.execute("type_text", {"text": "hi"}, token=coord.make_token(turn_id="t"))["status"] == "dispatched"
+    finally:
+        ex.close()
+
+
+# ---------------------------------------------------------------- live log 19 Dec 22:08-22:32
+
+@pytest.mark.parametrize("text", ["log in", "turn it on", "switch the wifi on", "zoom in"])
+def test_complete_phrasal_verbs_are_not_fragments(text):
+    assert derive_action_scope(text).allows("click_at", {"x": 1, "y": 1})[0], text
+
+
+@pytest.mark.parametrize("text", ["launch whatsapp", "start the calculator please", "calculator kholo",
+                                  "can you get me the text editor"])
+def test_unrecognised_open_wording_may_open_apps(text):
+    scope = derive_action_scope(text)
+    assert scope.allows("open_application", {"app": "x"})[0], (text, scope.kind)
+
+
+@pytest.mark.parametrize("text", ["do not open a new tab", "don't open anything new", "calculator mat kholo"])
+def test_negated_open_still_blocks_opening(text):
+    scope = derive_action_scope(text)
+    for tool in ("open_application", "open_browser_tab", "open_url", "search_web"):
+        assert not scope.allows(tool, {})[0], (text, tool)
+
+
+def test_invalid_address_authorizes_nothing():
+    scope = derive_action_scope("Open https://user:pass@example.org")
+    for tool in ("open_browser_tab", "open_url", "click_at", "type_text"):
+        assert not scope.allows(tool, {})[0], tool
+
+
+def test_go_to_site_opens_it_once_after_tab_confirmed_missing():
+    from ubuntu_sky.desktop_bridge import DesktopBridgeServer
+    coord = GenerationCoordinator()
+    rt = RuntimeState("x11", coordinator=coord, desktop_control_consent=True, input_ready=True,
+                      browser_bridge_consent=True, browser_bridge_ready=True, mode=ControlMode.RUNNING)
+    ex = DesktopActionExecutor(MagicMock(), None, coordinator=coord, runtime_state=rt)
+    from test_concurrent_navigation import snapshot as unlocked_desktop
+    ex.router.native_desktop = MagicMock()
+    ex.router.native_desktop.snapshot.return_value = unlocked_desktop()
+    try:
+        scope = derive_action_scope("switch to the YouTube tab", turn_id="t1")
+        assert scope.kind == ActionScopeKind.BROWSER_TAB_ONLY
+        url = {"url": "https://www.youtube.com/"}
+        # Before checking: no duplicate creation.
+        assert ex.execute("open_browser_tab", url, token=coord.make_token(turn_id="t1"), scope=scope)["status"] == "denied"
+        # browser_query confirms there is no YouTube tab ...
+        ex._execute_read_only = lambda *a, **k: {"status": "not_found", "tabs": []}
+        ex.execute("browser_query", {"site": "youtube.com"}, token=coord.make_token(turn_id="t1"), scope=scope)
+        with __import__("unittest.mock").mock.patch("ubuntu_sky.desktop_tools.open_target",
+                                                    return_value={"status": "dispatched", "method": "native_launcher"}) as opener:
+            res = ex.execute("open_browser_tab", url, token=coord.make_token(turn_id="t1"), scope=scope)
+            assert res["status"] != "denied", res
+            opener.assert_called_once()
+        # ... but only the requested site, and only in that turn.
+        assert ex.execute("open_url", {"url": "https://evil.example/"}, token=coord.make_token(turn_id="t1"),
+                          scope=scope)["status"] == "denied"
+        scope2 = derive_action_scope("switch to the YouTube tab", turn_id="t2")
+        assert ex.execute("open_browser_tab", url, token=coord.make_token(turn_id="t2"), scope=scope2)["status"] == "denied"
     finally:
         ex.close()

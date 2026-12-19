@@ -41,7 +41,7 @@ It is a free, open-source take on the idea behind OpenAI's Sky/Skydive, for Linu
 ## Install
 
 ```bash
-git clone https://github.com/<your-account>/<repo>.git spidey
+git clone https://github.com/Shuraim08/spidey.git spidey
 cd spidey
 ./scripts/install.sh
 ```

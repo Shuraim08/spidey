@@ -151,7 +151,8 @@ def _derive_action_scope(text: str, turn_id: str = "") -> ActionScope:
     try:
         destination = direct_navigation(clean, _CHROME_SITE_MAP)
     except ValueError:
-        return ActionScope(kind=ActionScopeKind.CHAT_ONLY, trusted_text=clean, turn_id=turn_id)
+        # An invalid or credential-bearing address: answer, but authorize no desktop change.
+        return ActionScope(kind=ActionScopeKind.LOCAL_QUERY, trusted_text=clean, turn_id=turn_id)
     if destination is not None:
         return ActionScope(kind=ActionScopeKind.BROWSER_NAVIGATION, trusted_text=clean,
                            target_site=site_host, turn_id=turn_id, navigation_url=destination)

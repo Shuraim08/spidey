@@ -611,10 +611,28 @@ SWITCH_TOOLS = frozenset({
 
 
 _UNFINISHED_TAIL_RE = re.compile(
-    r"(?:\b(?:can|could|would|will) you|\band|\bthe|\bto|\ba|\ban|\bfor|\binto|\bin|\bon|\blet me|"
+    r"(?:\b(?:can|could|would|will) you|\band|\bthe|\ba|\ban|\bfor|\binto|\blet me|"
     r"\bi want(?: to)?|\baur|\bki|\bko|\bmein)\s*[.,!?]*$",
     re.IGNORECASE,
 )
+
+
+_NEGATED_CREATION_RE = re.compile(
+    r"\b(?:do not|don't|dont|never|without|no need to)\b[^.]*\b(?:open|opening|create|launch|new)\b"
+    r"|\b(?:mat|nahi|nahin)\s+(?:kholo|kholna|open)\b|\b(?:kholo|open)\s+(?:mat|nahi|nahin)\b",
+    re.IGNORECASE,
+)
+
+
+def url_matches_site(url: str, site: str) -> bool:
+    """True when url points at the requested site (e.g. https://www.youtube.com/... for youtube.com)."""
+    from urllib.parse import urlsplit
+    site = (site or "").lower().strip().removeprefix("www.")
+    try:
+        host = (urlsplit(url or "").hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return False
+    return bool(site and host and (host == site or host.endswith("." + site)))
 
 
 def _looks_unfinished(text: str) -> bool:
@@ -662,6 +680,11 @@ class ActionScope:
         if self.kind == ActionScopeKind.LOCAL_QUERY:
             return False, "Query-only turn cannot mutate desktop state."
 
+        if (self.kind != ActionScopeKind.BROWSER_NAVIGATION
+                and (tool_name in CREATION_TOOLS or tool_name in ("open_browser_tab", "search_web"))
+                and _NEGATED_CREATION_RE.search(self.trusted_text or "")):
+            return False, "The user said not to open anything new."
+
         if self.kind == ActionScopeKind.FULL_ASSISTANT and _looks_unfinished(self.trusted_text):
             return False, "Wait for the user to finish the instruction."
 
@@ -673,8 +696,11 @@ class ActionScope:
                 return False, "Wait for the user to finish the instruction."
             # Follow-ups may act inside what is already open. Opening apps, windows, tabs or
             # addresses needs an explicit "open ..." instruction, which has its own checks.
-            if tool_name in CREATION_TOOLS or tool_name in ("open_browser_tab", "search_web"):
-                return False, "Opening a new app, window, tab or address needs an explicit open request from the user."
+            # Opening apps and web pages is ordinary help even when the sentence pattern did not
+            # recognise the request ("launch ...", "start ...", "kholo"). Only an explicit
+            # "don't open / no new tab" forbids it. New windows and workspaces stay explicit.
+            if tool_name in ("open_new_window", "create_workspace"):
+                return False, "A new window or workspace needs an explicit request from the user."
             return True, "ok"
         if self.kind == ActionScopeKind.TASK_CONTROL:
             if re.match(r"^(?:resume|continue)\b", self.trusted_text, re.I):
