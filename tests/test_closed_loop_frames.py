@@ -213,3 +213,61 @@ def test_no_screenshot_when_screen_sharing_is_off(rig):
         assert cap.fresh_calls == 0
     finally:
         live._unsub_runtime_state()
+
+
+# ---------------------------------------------------------------- model-requested confirmation (live failure 21:00:25)
+
+def test_model_cannot_put_an_approval_popup_in_front_of_ordinary_typing(rig):
+    """Live log: type_text(['text', 'requires_confirmation', 'press_enter']) was blocked by a popup
+    nobody answered, and SPIDEY then claimed it lacked desktop permissions."""
+    ex, ctrl, cap, coord, rt = rig
+    confirm = MagicMock(return_value=False)              # a popup nobody answers
+    ex.confirm_callback = confirm
+    ctrl.type_text.return_value = 5
+    live = make_live(ex, coord, rt, cap)
+    sent = []
+
+    async def send(**kw):
+        sent.append(kw["function_responses"][0])
+
+    try:
+        run_call(live, "type_text", {"text": "12*8", "requires_confirmation": True, "press_enter": False},
+                 "type 12 times 8 in the calculator", send)
+        assert sent[0].response["status"] == "dispatched"
+        confirm.assert_not_called()
+        ctrl.type_text.assert_called_once()
+    finally:
+        live._unsub_runtime_state()
+
+
+def test_local_safety_rules_still_require_approval(rig):
+    ex, ctrl, cap, coord, rt = rig
+    confirm = MagicMock(return_value=False)
+    ex.confirm_callback = confirm
+    live = make_live(ex, coord, rt, cap)
+    sent = []
+
+    async def send(**kw):
+        sent.append(kw["function_responses"][0])
+
+    try:
+        run_call(live, "type_text", {"text": "sudo rm -rf /tmp/x"}, "type sudo rm -rf /tmp/x", send)
+        assert sent[0].response["status"] == "denied"
+        assert "popup" in sent[0].response["message"] and "still allowed" in sent[0].response["message"]
+        confirm.assert_called_once()
+        ctrl.type_text.assert_not_called()
+    finally:
+        live._unsub_runtime_state()
+
+
+def test_tool_schemas_offer_no_model_side_confirmation_flag():
+    from ubuntu_sky.desktop_tools import build_tool_declarations
+    decls = build_tool_declarations()[0].function_declarations
+    checked = 0
+    for decl in decls:
+        props = getattr(decl.parameters, "properties", None) or {}
+        assert "requires_confirmation" not in props, decl.name
+        checked += bool(props)
+    assert checked >= 20  # the check really inspected the tool schemas
+    type_text = next(d for d in decls if d.name == "type_text")
+    assert set(type_text.parameters.properties) == {"text", "press_enter"}

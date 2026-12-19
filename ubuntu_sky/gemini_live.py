@@ -1141,6 +1141,10 @@ class GeminiLiveSessionManager:
         if cur_scope is None:
             cur_scope = derive_action_scope(self._current_user_utterance or "", turn_id=turn_id)
         name, args = call.name, dict(call.args or {})
+        # The model may not add its own approval step to ordinary input. Approval for
+        # risky actions is decided locally (dangerous text, shortcuts, consequential sends).
+        if args.pop("requires_confirmation", None):
+            log.info("Ignored model-requested confirmation for %s; local safety rules decide.", name)
         if cur_scope.kind == ActionScopeKind.BROWSER_NAVIGATION and name in (
             NAV_TOOLS | {"click_at", "move_mouse", "press_shortcut", "press_key", "type_text",
                          "open_application", "switch_to_application", "switch_to_tab"}

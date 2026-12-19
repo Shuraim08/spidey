@@ -1184,7 +1184,7 @@ class DesktopActionExecutor:
                         detail=f"Allow {button}-click ({clicks}x) at normalized ({x:.0f}, {y:.0f})?",
                     )
                     if not ok_ui:
-                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "User denied click confirmation."}
+                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "Not approved on SPIDEY's confirmation popup (denied or not answered). Desktop control is still allowed; tell the user the popup needs their answer instead of saying permissions are missing."}
                     ok_cons, cons_msg = self.approvals.verify_and_consume(
                         aid or "",
                         canonical_action="click_at",
@@ -1270,7 +1270,7 @@ class DesktopActionExecutor:
                         detail=f"Allow typing sensitive text?\n\n{text}",
                     )
                     if not ok_ui:
-                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "User denied typing confirmation."}
+                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "Not approved on SPIDEY's confirmation popup (denied or not answered). Desktop control is still allowed; tell the user the popup needs their answer instead of saying permissions are missing."}
                     ok_cons, cons_msg = self.approvals.verify_and_consume(
                         aid or "",
                         canonical_action="type_text",
@@ -1342,7 +1342,7 @@ class DesktopActionExecutor:
                         detail=f"Allow pressing keyboard shortcut {' + '.join(keys)}?",
                     )
                     if not ok_ui:
-                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "User denied shortcut."}
+                        return {"status": "interrupted" if why == "interrupted" else "denied", "message": "Not approved on SPIDEY's confirmation popup (denied or not answered). Desktop control is still allowed; tell the user the popup needs their answer instead of saying permissions are missing."}
                     ok_cons, cons_msg = self.approvals.verify_and_consume(
                         aid or "",
                         canonical_action="press_shortcut",
@@ -1830,7 +1830,6 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
                     "y": {"type": "NUMBER"},
                     "button": {"type": "STRING"},
                     "clicks": {"type": "INTEGER"},
-                    "requires_confirmation": {"type": "BOOLEAN"},
                 },
                 "required": ["x", "y"],
             },
@@ -1867,7 +1866,7 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
-                "properties": {"text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}, "requires_confirmation": {"type": "BOOLEAN"}},
+                "properties": {"text": {"type": "STRING"}, "press_enter": {"type": "BOOLEAN"}},
                 "required": ["text"],
             },
         ),
@@ -1883,7 +1882,7 @@ def build_tool_declarations(non_blocking: bool = True) -> List[types.Tool]:
             behavior=behavior,
             parameters={
                 "type": "OBJECT",
-                "properties": {"keys": {"type": "ARRAY", "items": {"type": "STRING"}}, "requires_confirmation": {"type": "BOOLEAN"}},
+                "properties": {"keys": {"type": "ARRAY", "items": {"type": "STRING"}}},
                 "required": ["keys"],
             },
         ),
