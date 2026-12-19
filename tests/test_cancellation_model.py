@@ -328,3 +328,38 @@ def test_network_disconnect_pauses_task_not_stop_and_no_tool_replay(tmp_path: Pa
         mgr._unsub_runtime_state()
         ex.mutation_queue.close()
         mem.close()
+
+
+def test_revoke_and_grant_preserve_control_mode_and_cancel_in_flight(tmp_path: Path):
+    coord = GenerationCoordinator()
+    rt = RuntimeState("x11", coordinator=coord, desktop_control_consent=True, input_ready=True, mode=ControlMode.RUNNING)
+    ctrl = _fake_ctrl()
+    ex = DesktopActionExecutor(ctrl, None, coordinator=coord, runtime_state=rt)
+    try:
+        # (a) emergency stop -> revoke -> grant -> still STOPPED until explicit resume
+        rt.stop("emergency_stop")
+        rt.revoke("desktop_input")
+        assert rt.snapshot().mode == ControlMode.STOPPED
+        assert rt.snapshot().stop_reason == "emergency_stop"
+        rt.grant("desktop_input")
+        assert rt.snapshot().mode == ControlMode.STOPPED
+        assert coord.stopped is True
+        assert rt.can("desktop_input")[0] is False
+        ok, snap = rt.resume(by_user=True)
+        assert ok is True
+        assert snap.mode == ControlMode.RUNNING
+        assert rt.can("desktop_input")[0] is True
+
+        # (b) revoke alone -> in-flight token interrupted, held input released, ControlMode unchanged, can() denies
+        in_flight = coord.make_token(turn_id="t1")
+        rt.revoke("desktop_input")
+        assert rt.snapshot().mode == ControlMode.RUNNING
+        assert rt.snapshot().stop_reason == ""
+        assert in_flight.is_cancelled() is True
+        assert ex.execute("click_at", {"x": 500, "y": 500}, token=in_flight)["status"] in ("denied", "interrupted")
+        ctrl.release_all.assert_called()
+        ok_can, reason = rt.can("desktop_input")
+        assert ok_can is False
+        assert "disabled" in reason.lower()
+    finally:
+        ex.mutation_queue.close()

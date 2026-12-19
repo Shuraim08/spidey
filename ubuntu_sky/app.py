@@ -1445,6 +1445,12 @@ class SpideyApp(QtCore.QObject):
             gemini_connected=False,
             mic_ready=False,
         )
+        if self.executor is not None and getattr(self.executor, "_unsub_runtime_state", None):
+            try:
+                self.executor._unsub_runtime_state()
+                self.executor._unsub_runtime_state = None
+            except Exception:
+                pass
         self.executor = self._make_executor(input_ctrl=None, screen_cap=None)
         self._start_dormant_listener()
 

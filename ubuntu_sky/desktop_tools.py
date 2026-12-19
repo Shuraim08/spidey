@@ -153,6 +153,30 @@ class DesktopActionExecutor:
         self._input_surface = None
         self._verified_by_turn: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.is_temporary: Callable[[], bool] = is_temporary or (lambda: False)
+        self._last_desktop_consent = self.runtime_state.snapshot().desktop_control_consent
+        self._unsub_runtime_state = self.runtime_state.subscribe(self._on_runtime_consent_changed)
+
+    def _on_runtime_consent_changed(self, snap: Any) -> None:
+        prev = self._last_desktop_consent
+        cur = bool(snap.desktop_control_consent)
+        self._last_desktop_consent = cur
+        if prev and not cur:
+            self.mutation_queue.cancel_and_drain("desktop_control_disabled")
+            self.approvals.revoke_all()
+            if self.input_ctrl is not None and hasattr(self.input_ctrl, "release_all"):
+                try:
+                    self.input_ctrl.release_all()
+                except Exception:
+                    log.exception("Could not release held native desktop input on consent revoke.")
+
+    def close(self) -> None:
+        if getattr(self, "_unsub_runtime_state", None):
+            try:
+                self._unsub_runtime_state()
+            except Exception:
+                pass
+            self._unsub_runtime_state = None
+        self.mutation_queue.close()
 
     @property
     def input_ctrl(self) -> Optional[DesktopInput]:

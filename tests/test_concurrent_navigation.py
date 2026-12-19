@@ -213,7 +213,7 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(self.tool()["status"], "denied")
         self.ex.runtime_state.revoke("desktop_input")
         self.d.snapshot.return_value = snapshot()
-        self.assertEqual(self.tool(call_id="disabled")["status"], "interrupted")
+        self.assertIn(self.tool(call_id="disabled")["status"], ("denied", "interrupted"))
         self.b.request_browser.assert_not_called()
         self.launch.assert_not_called()
 
